@@ -183,10 +183,14 @@ def resume(root: Path, as_json: bool = False) -> int:
     if as_json:
         records = []
         for rec in data["records"]:
+            if type(rec.get("exit_code")) is not int:
+                raise RelayError("交接记录中的命令退出码无效。")
+            if "changed_during_run" in rec and rec["changed_during_run"] is not None and type(rec["changed_during_run"]) is not bool:
+                raise RelayError("交接记录中的执行期间变化标记无效。")
             records.append({"command": rec["command"], "exit_code": rec["exit_code"],
                             "recorded_at": rec["recorded_at"],
-                            "current": rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run"),
-                            "changed_during_run": rec.get("changed_during_run", False)})
+                            "current": rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False,
+                            "changed_during_run": rec.get("changed_during_run")})
         result = {"schema_version": 1, "saved_at": data.get("saved_at"),
                   "self_reported": {"goal": data["goal"], "next_action": data["next_action"],
                                     "done": data.get("done_claims", []), "blockers": data.get("blockers", [])},
@@ -196,7 +200,7 @@ def resume(root: Path, as_json: bool = False) -> int:
                           "head_changed": saved.get("head") != current["head"],
                           "index_changed": saved.get("index") != current["index"],
                           "changed_files": changed}, "records": records}
-        print(json.dumps(result, ensure_ascii=True))
+        print(json.dumps(result, ensure_ascii=True, allow_nan=False))
         return 0
     print("# Agent Relay 交接\n")
     print(f"目标（自述，未验证）：{data['goal']}\n下一步（自述，未验证）：{data['next_action']}")

@@ -105,6 +105,36 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual(data["git"]["changed_files"], ["新文件.txt"])
         self.assertFalse(data["records"][0]["current"])
 
+    def test_resume_json_missing_change_flag_is_not_current(self):
+        self.save()
+        self.assertEqual(self.relay("record", "--", sys.executable, "-c", "pass").returncode, 0)
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for flag in (None, "missing"):
+            if flag is None:
+                data["records"][0]["changed_during_run"] = None
+            else:
+                data["records"][0].pop("changed_during_run", None)
+            path.write_text(json.dumps(data), encoding="utf-8")
+            result = self.relay("resume", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(result.stdout)["records"][0]
+            self.assertFalse(record["current"])
+            self.assertIsNone(record["changed_during_run"])
+
+    def test_resume_json_rejects_invalid_exit_code_and_reports_mutation(self):
+        self.save()
+        self.assertEqual(self.relay("record", "--", sys.executable, "-c", "from pathlib import Path; Path('app.py').write_text('x')").returncode, 0)
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertFalse(json.loads(self.relay("resume", "--json").stdout)["records"][0]["current"])
+        for invalid in (float("inf"), False, "0"):
+            data["records"][0]["exit_code"] = invalid
+            path.write_text(json.dumps(data), encoding="utf-8")
+            result = self.relay("resume", "--json")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
     def test_windows_launcher_works_from_another_repository(self):
         p = subprocess.run(["cmd.exe", "/d", "/c", str(PROJECT / "relay.cmd"), "save", "--goal", "demo", "--next", "continue"],
