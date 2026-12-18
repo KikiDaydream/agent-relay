@@ -1,0 +1,132 @@
+"""Read-only diagnostics for a repository and its local checkpoint."""
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+from .cli import DIR, RelayError, load, path_for, repo_root, snapshot, snapshot_fingerprint
+
+
+def _text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _strings(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _sha256(value) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _valid_file(name: str, entry) -> bool:
+    if not isinstance(entry, dict) or "\0" in name:
+        return False
+    if os.name == "nt" and ("\\" in name or ":" in name):
+        return False
+    kind = entry.get("type")
+    # Git can list an untracked nested repository as "directory/".
+    parts = (name.removesuffix("/") if kind == "other" else name).split("/")
+    if parts[0] == DIR or any(part in ("", ".", "..", ".git") for part in parts):
+        return False
+    if kind == "file":
+        return _sha256(entry.get("sha256")) and isinstance(entry.get("executable"), bool)
+    if kind == "symlink":
+        return _sha256(entry.get("target_hash"))
+    return kind in ("missing", "other")
+
+
+def _validate_snapshot(saved: dict) -> None:
+    if not _text(saved.get("branch")):
+        raise RelayError("Git 快照缺少有效字段：branch")
+    head = saved.get("head")
+    if not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", head):
+        raise RelayError("Git 快照缺少有效字段：head")
+    for key in ("index", "fingerprint"):
+        if not _sha256(saved.get(key)):
+            raise RelayError(f"Git 快照缺少有效字段：{key}")
+    if not isinstance(saved.get("files"), dict):
+        raise RelayError("Git 快照文件列表无效。")
+    for name, entry in saved["files"].items():
+        if not _valid_file(name, entry):
+            raise RelayError(f"Git 快照文件条目无效：{name!r}")
+    if saved["fingerprint"] != snapshot_fingerprint(saved):
+        raise RelayError("Git 快照指纹与保存的内容不符。")
+
+
+def _validate_checkpoint(data: dict) -> None:
+    # load checks the version value, but True and 1.0 also compare equal to 1.
+    if type(data["schema_version"]) is not int:
+        raise RelayError("交接记录版本无效。")
+    for key in ("goal", "next_action"):
+        if not _text(data.get(key)):
+            raise RelayError(f"交接记录缺少有效字段：{key}")
+    if "saved_at" in data and not _text(data["saved_at"]):
+        raise RelayError("交接记录保存时间无效。")
+    for key in ("done_claims", "blockers"):
+        if not _strings(data.get(key, [])):
+            raise RelayError(f"交接记录字段必须为字符串列表：{key}")
+    _validate_snapshot(data["snapshot"])
+    for number, rec in enumerate(data["records"], start=1):
+        if not isinstance(rec, dict):
+            raise RelayError(f"第 {number} 条命令记录无效。")
+        command = rec.get("command")
+        if not _strings(command) or not command or not command[0] or any("\0" in arg for arg in command):
+            raise RelayError(f"第 {number} 条命令参数无效。")
+        if type(rec.get("exit_code")) is not int or not isinstance(rec.get("changed_during_run"), bool):
+            raise RelayError(f"第 {number} 条命令的退出码或变化标记无效。")
+        if not _sha256(rec.get("fingerprint")) or not _text(rec.get("recorded_at")):
+            raise RelayError(f"第 {number} 条命令的指纹或记录时间无效。")
+        duration = rec.get("duration_seconds", 0)
+        if type(duration) not in (int, float) or not 0 <= duration < math.inf:
+            raise RelayError(f"第 {number} 条命令的耗时无效。")
+
+
+def _check_checkpoint(root: Path) -> dict:
+    path = path_for(root)
+    try:
+        # Match the writer's refusal to follow links at either location.
+        if not stat.S_ISDIR(path.parent.lstat().st_mode):
+            raise RelayError(f"交接目录路径无效：{path.parent}")
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise RelayError(f"交接记录路径无效：{path}")
+    except FileNotFoundError:
+        return {"name": "checkpoint", "status": "not_created", "detail": "尚未保存交接；首次使用请运行 relay save。"}
+    try:
+        _validate_checkpoint(load(root))
+    except RecursionError as exc:
+        raise RelayError("交接记录嵌套过深，无法读取。") from exc
+    return {"name": "checkpoint", "status": "ok", "detail": str(path)}
+
+
+def doctor(root: Path | None = None, as_json: bool = False) -> int:
+    checks = []
+    try:
+        if root is None:
+            root = repo_root()
+        state = snapshot(root)
+        checks.append({"name": "git", "status": "ok", "detail": f"{state['branch']} @ {state['head'][:12]}"})
+    except (RelayError, OSError, ValueError) as exc:
+        checks.append({"name": "git", "status": "error", "detail": str(exc)})
+    if root is None:
+        checks.append({"name": "checkpoint", "status": "skipped", "detail": "无法定位仓库，未检查交接记录。"})
+    else:
+        try:
+            checks.append(_check_checkpoint(root))
+        except (RelayError, OSError, ValueError, TypeError) as exc:
+            checks.append({"name": "checkpoint", "status": "error", "detail": str(exc)})
+    healthy = all(check["status"] != "error" for check in checks)
+    report = {"healthy": healthy, "repository": str(root) if root else None, "python": sys.version.split()[0], "checks": checks}
+    if as_json:
+        print(json.dumps(report, ensure_ascii=True))
+    else:
+        print(f"Agent Relay 诊断 · {root or '未知仓库'}")
+        print(f"Python: {report['python']}")
+        for check in checks:
+            print(f"{check['name']}: {check['status']} — {check['detail']}")
+        print("诊断仅检查当前环境和记录格式，不代表测试已通过。")
+    return 0 if healthy else 1
