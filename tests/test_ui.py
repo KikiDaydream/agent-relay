@@ -1,41 +1,98 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from html import escape
+from html.parser import HTMLParser
 import http.client
-import argparse
+import json
+import multiprocessing
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode
-import sys
 
-from relay.cli import record, save
-from relay.ui import RelayServer, revision
+from relay import cli, ui
+
+
+def save_during_replace(root, contended):
+    """Notify the test only once the child has actually encountered a held OS lock."""
+    os.chdir(root)
+    if os.name == "nt":
+        module, name = cli.msvcrt, "locking"
+        nonblocking = (module.LK_NBLCK, 1)
+    else:
+        module, name = cli.fcntl, "flock"
+        nonblocking = (module.LOCK_EX | module.LOCK_NB,)
+    lock = getattr(module, name)
+
+    def probe(fd, *args):
+        try:
+            lock(fd, *nonblocking)
+        except (PermissionError, BlockingIOError):
+            contended.set()
+            lock(fd, *args)
+
+    with patch.object(module, name, probe):
+        raise SystemExit(cli.main(["save", "--next", "CLI"]))
+
+
+class HandoffForm(HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.fields = {}
+        self.textarea = None
+        self.feed(page)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "input":
+            self.fields[attrs["name"]] = attrs.get("value", "")
+        if tag == "textarea":
+            self.textarea = attrs["name"]
+            self.fields[self.textarea] = ""
+
+    def handle_data(self, data):
+        if self.textarea:
+            self.fields[self.textarea] += data
+
+    def handle_endtag(self, tag):
+        if tag == "textarea":
+            self.textarea = None
 
 
 class BrowserUITests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
         def git(*args):
             subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
         git("init", "-q")
         git("config", "user.email", "test@example.invalid")
         git("config", "user.name", "Test")
         (self.root / "app.py").write_text("print(1)\n", encoding="utf-8")
         git("add", "app.py")
         git("commit", "-qm", "initial")
-        self.server = RelayServer(self.root)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
+        self.server = self.start_server()
 
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=3)
-        self.temp.cleanup()
+    def start_server(self):
+        server = ui.RelayServer(self.root)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, timeout=3)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
 
-    def request(self, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+    def request(self, method, path, body=None, headers=None, server=None):
+        conn = http.client.HTTPConnection("127.0.0.1", (server or self.server).server_port, timeout=10)
         try:
             conn.request(method, path, body, headers or {})
             response = conn.getresponse()
@@ -43,13 +100,57 @@ class BrowserUITests(unittest.TestCase):
         finally:
             conn.close()
 
+    def form(self, page):
+        fields = HandoffForm(page).fields
+        self.assertEqual(set(fields), {"token", "revision", "goal", "next", "done", "blocker"})
+        return fields
+
+    def get_form(self, server=None):
+        status, page = self.request("GET", "/", server=server)
+        self.assertEqual(status, 200, page)
+        return self.form(page)
+
+    def post(self, fields, server=None, **headers):
+        return self.request("POST", "/save", urlencode(fields),
+                            {"Content-Type": "application/x-www-form-urlencoded", **headers}, server)
+
+    def relay(self, *args, expected=0):
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONIOENCODING="utf-8")
+        result = subprocess.run([sys.executable, "-B", "-m", "relay", *args], cwd=self.root, env=env,
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result
+
+    @contextmanager
+    def pause_request(self, module, name, request, *, after=False):
+        """Hold the first call at a known point while a second client makes progress."""
+        reached, release = threading.Event(), threading.Event()
+        original = getattr(module, name)
+
+        def paused(*args, **kwargs):
+            if after:
+                value = original(*args, **kwargs)
+            if not reached.is_set():
+                reached.set()
+                if not release.wait(15):
+                    raise AssertionError(f"Timed out waiting to release {name}")
+            return value if after else original(*args, **kwargs)
+
+        with ThreadPoolExecutor(1) as pool, patch.object(module, name, paused):
+            result = pool.submit(request)
+            try:
+                self.assertTrue(reached.wait(10), f"Did not reach {name}")
+                yield result
+            finally:
+                release.set()
+
     def test_empty_save_and_detect_drift(self):
         status, page = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("尚未保存", page)
-        body = urlencode({"token": self.server.token, "revision": revision(self.root), "goal": "修复缓存", "next": "检查测试", "done": "修改一\n修改二", "blocker": "失败"})
-        status, _ = self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(status, 303)
+        form = self.form(page)
+        form.update(goal="修复缓存", next="检查测试", done="修改一\n修改二", blocker="失败")
+        self.assertEqual(self.post(form)[0], 303)
         self.assertTrue((self.root / ".agent-relay" / "checkpoint.json").exists())
         status, page = self.request("GET", "/")
         self.assertIn("快照一致", page)
@@ -61,38 +162,167 @@ class BrowserUITests(unittest.TestCase):
         self.assertIn("app.py", page)
 
     def test_rejects_cross_origin_and_escapes_untrusted_text(self):
-        body = urlencode({"token": self.server.token, "revision": revision(self.root), "goal": "<script>alert(1)</script>", "next": "测试"})
-        status, _ = self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://example.invalid"})
-        self.assertEqual(status, 403)
-        bad = urlencode({"token": "wrong", "goal": "x", "next": "y"})
-        status, _ = self.request("POST", "/save", bad, {"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(status, 403)
-        status, _ = self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(status, 303)
-        status, page = self.request("GET", "/")
+        form = dict(self.get_form(), goal="<script>alert(1)</script>", next="测试")
+        self.assertEqual(self.post(form, Origin="https://example.invalid")[0], 403)
+        self.assertEqual(self.post(dict(form, token="wrong"))[0], 403)
+        self.assertEqual(self.post(form)[0], 303)
+        _, page = self.request("GET", "/")
         self.assertNotIn("<script>alert(1)</script>", page)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
-        status, _ = self.request("GET", "/", headers={"Host": "evil.example"})
-        self.assertEqual(status, 403)
+        self.assertEqual(self.request("GET", "/", headers={"Host": "evil.example"})[0], 403)
 
-    def test_second_tab_does_not_overwrite_newer_handoff(self):
-        old = revision(self.root)
-        def submit(goal):
-            body = urlencode({"token": self.server.token, "revision": old, "goal": goal, "next": "继续"})
-            return self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded"})
-        self.assertEqual(submit("第一个窗口")[0], 303)
-        status, page = submit("第二个窗口的输入")
+    def test_conflict_compares_all_fields_and_rechecks_on_retry(self):
+        first, second = self.get_form(), self.get_form()
+        saved = {key: f'已存{key}<&"' for key in ("goal", "next", "done", "blocker")}
+        draft = {key: f'草稿{key}</textarea>&"' for key in saved}
+        self.assertEqual(self.post({**first, **saved})[0], 303)
+        status, page = self.post({**second, **draft})
         self.assertEqual(status, 409)
-        self.assertIn("交接已被其他窗口修改", page)
-        self.assertIn("第二个窗口的输入", page)
-        _, saved = self.request("GET", "/")
-        self.assertIn("第一个窗口", saved)
-        self.assertNotIn("第二个窗口的输入", saved)
+        self.assertIn("覆盖", page)
+        for value in [*saved.values(), *draft.values()]:
+            self.assertIn(escape(value), page)
+            self.assertNotIn(value, page)
+        retry = self.form(page)
+        current = self.get_form()
+        self.assertEqual(retry, {**current, **draft})
+        self.assertEqual(current, {**current, **saved})
+        self.assertEqual(self.post(dict(current, goal="第三个窗口"))[0], 303)
+        status, page = self.post(retry)
+        self.assertEqual(status, 409)
+        self.assertIn("第三个窗口", page)
+        self.assertEqual(self.get_form()["goal"], "第三个窗口")
+        self.assertEqual(self.post(self.form(page))[0], 303)
+        self.assertEqual(self.get_form()["goal"], draft["goal"])
+
+    def test_get_during_cli_save_keeps_original_revision(self):
+        for goal in ("", "B"):
+            with self.subTest(goal=goal):
+                original = self.get_form()
+                self.assertEqual(original["goal"], goal)
+                with self.pause_request(ui, "snapshot", self.get_form) as reading:
+                    self.relay("save", "--goal", goal + "B", "--next", "继续")
+                stale = reading.result()
+                self.assertEqual(stale, original)
+                self.assertEqual(self.post(dict(stale, goal="草稿", next="新步骤"))[0], 409)
+                self.assertEqual(self.get_form()["goal"], goal + "B")
+
+    def test_update_during_conflict_render_requires_another_review(self):
+        stale = dict(self.get_form(), goal="草稿", next="继续")
+        self.relay("save", "--goal", "第一版", "--next", "继续")
+        first = self.get_form()
+        with self.pause_request(ui, "snapshot", lambda: self.post(stale)) as conflict:
+            self.relay("save", "--goal", "第二版")
+        status, page = conflict.result()
+        self.assertEqual(status, 409)
+        self.assertIn("第一版", page)
+        self.assertEqual(self.form(page), dict(stale, revision=first["revision"]))
+        self.assertEqual(self.post(self.form(page))[0], 409)
+        self.assertEqual(self.get_form()["goal"], "第二版")
+
+    def test_validation_error_keeps_draft_and_its_revision(self):
+        self.relay("save", "--goal", "A", "--next", "继续")
+        original = self.get_form()
+        invalid = dict(original, goal=" ", next="草稿", done="一\n二", blocker="<&>")
+        with self.pause_request(ui, "snapshot", lambda: self.post(invalid)) as validating:
+            self.assertEqual(self.post(dict(original, goal="B"))[0], 303)
+        for status, page in (validating.result(), self.post(invalid)):
+            self.assertEqual(status, 400)
+            draft = self.form(page)
+            self.assertEqual(draft, invalid)
+            self.assertEqual(self.post(dict(draft, goal="补全"))[0], 409)
+            self.assertEqual(self.get_form()["goal"], "B")
+
+    def test_cli_record_during_web_save_survives_retry(self):
+        self.relay("save", "--goal", "A", "--next", "继续")
+        draft = dict(self.get_form(), goal="草稿")
+        with self.pause_request(cli, "snapshot", lambda: self.post(draft)) as saving:
+            self.relay("record", "--", sys.executable, "-B", "-c", "pass")
+        status, page = saving.result()
+        self.assertEqual(status, 409)
+        self.assertIn("退出码 0", page)
+        self.assertEqual(self.get_form()["goal"], "A")
+        self.assertEqual(self.post(self.form(page))[0], 303)
+        data = json.loads(cli.path_for(self.root).read_bytes())
+        self.assertEqual(data["goal"], "草稿")
+        self.assertEqual(len(data["records"]), 1)
+
+    def test_cli_partial_save_waits_for_web_replace_and_merges(self):
+        self.relay("save", "--goal", "A", "--next", "继续")
+        draft = dict(self.get_form(), goal="B")
+        ctx = multiprocessing.get_context("spawn")
+        contended = ctx.Event()
+        child = ctx.Process(target=save_during_replace, args=(self.root, contended))
+        with self.pause_request(os, "replace", lambda: self.post(draft)) as saving:
+            child.start()
+            self.addCleanup(child.join, 10)
+            self.assertTrue(contended.wait(8), "CLI did not contend for the web writer's lock")
+        self.assertEqual(saving.result()[0], 303)
+        child.join(10)
+        self.assertEqual(child.exitcode, 0)
+        current = self.get_form()
+        self.assertEqual((current["goal"], current["next"]), ("B", "CLI"))
+
+    def test_record_does_not_lock_command_or_overwrite_newer_save(self):
+        self.relay("save", "--goal", "A", "--next", "继续")
+        result = self.relay("record", "--", sys.executable, "-B", "-m", "relay", "save",
+                            "--goal", "B", expected=2)
+        self.assertIn("执行期间", result.stderr)
+        self.assertEqual(self.get_form()["goal"], "B")
+
+    def test_concurrent_tabs_and_servers_have_one_winner(self):
+        for server in (self.server, self.start_server()):
+            with self.subTest(port=server.server_port):
+                first = dict(self.get_form(), goal="一", next="继续")
+                second = dict(self.get_form(server), goal=f"二 {server.server_port}", next="继续")
+                with self.pause_request(cli, "snapshot", lambda: self.post(first)) as saving:
+                    self.assertEqual(self.post(second, server)[0], 303)
+                status, page = saving.result()
+                self.assertEqual(status, 409)
+                self.assertEqual(self.form(page)["goal"], "一")
+                self.assertEqual(self.get_form()["goal"], second["goal"])
+
+    def test_slow_get_and_conflict_responses_do_not_block_saves(self):
+        stale = dict(self.get_form(), goal="A", next="继续")
+        self.assertEqual(self.post(stale)[0], 303)
+        for code, request in ((200, lambda: self.request("GET", "/")), (409, lambda: self.post(stale))):
+            for method, after in (("send_response", False), ("end_headers", True)):
+                with self.subTest(status=code, method=method):
+                    fresh = dict(self.get_form(), goal=f"{code} {method}")
+                    with self.pause_request(ui.Handler, method, request, after=after) as slow:
+                        self.assertEqual(self.post(fresh)[0], 303)
+                    status, page = slow.result()
+                    self.assertEqual(status, code)
+                    self.assertEqual(self.post(self.form(page))[0], 409)
+
+    def test_encoded_size_budget_excludes_only_one_revision(self):
+        def sized(form, size):
+            fields = dict(form, goal="中" * 3600 + "x" * 228, next="继续", done="")
+            revision = fields.pop("revision")
+            fields["done"] = "x" * (size - len(urlencode(fields)))
+            self.assertEqual(len(urlencode(fields)), size)
+            return dict(fields, revision=revision)
+
+        empty = self.get_form()
+        self.assertEqual(self.post(sized(empty, 32768))[0], 303)
+        status, page = self.post(sized(empty, 32740))
+        self.assertEqual(status, 409)
+        retry = self.form(page)
+        self.assertEqual(self.post(retry)[0], 303)
+        current = self.get_form()
+        self.assertEqual(self.post(sized(current, 32769))[0], 400)
+        self.assertEqual(self.post(sized(empty, 32769))[0], 400)
+        self.assertEqual(self.post(dict(sized(empty, 32768), extra="x"))[0], 400)
+        duplicate = [*sized(empty, 32768).items(), ("revision", "missing")]
+        self.assertEqual(self.post(duplicate)[0], 400)
+        self.assertEqual(self.post(dict(empty, revision="a" * 65, goal="x", next="y"))[0], 400)
+        inside = sized(current, 32723)
+        self.assertEqual(len(urlencode(inside)), 32797)
+        self.assertEqual(self.post(inside)[0], 303)
+        self.assertEqual(self.post(sized(self.get_form(), 32768))[0], 303)
 
     def test_shows_recorded_failure_and_when_it_becomes_stale(self):
-        save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
-        result = record(self.root, argparse.Namespace(command=[sys.executable, "-c", "import sys; sys.exit(7)"]))
-        self.assertEqual(result, 1)
+        self.relay("save", "--goal", "任务", "--next", "继续")
+        self.relay("record", "--", sys.executable, "-B", "-c", "import sys; sys.exit(7)", expected=1)
         _, page = self.request("GET", "/")
         self.assertIn("退出码 7", page)
         self.assertIn("对应当前快照", page)
