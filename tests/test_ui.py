@@ -86,6 +86,28 @@ class BrowserUITests(unittest.TestCase):
         _, page = self.request("GET", "/")
         self.assertIn("可能过期或执行期间文件变化", page)
 
+    def test_staging_empty_intent_to_add_changes_snapshot_and_command_badge(self):
+        (self.root / "empty.txt").touch()
+        subprocess.run(["git", "add", "-N", "--", "empty.txt"], cwd=self.root, check=True)
+        save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
+        command = ["git", "diff", "--cached", "--quiet", "--", "empty.txt"]
+        self.assertEqual(record(self.root, argparse.Namespace(command=command)), 0)
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("快照一致", page)
+        self.assertIn("对应当前快照", page)
+        self.assertEqual(self.request("GET", "/"), (status, page))
+
+        subprocess.run(["git", "add", "--", "empty.txt"], cwd=self.root, check=True)
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("工作区已变化", page)
+        self.assertIn("暂存区已变化", page)
+        self.assertIn(" ".join(command), page)
+        self.assertIn("退出码 0", page)
+        self.assertIn("可能过期", page)
+        self.assertNotIn("对应当前快照", page)
+
 
 if __name__ == "__main__":
     unittest.main()

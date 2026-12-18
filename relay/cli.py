@@ -36,6 +36,28 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def index_digest(root: Path) -> str:
+    # ls-files --stage alone cannot distinguish git add -N from a staged empty
+    # blob. Compare the index to the empty tree so membership is independent of
+    # HEAD and the worktree. Let Git supply the repository's object format.
+    empty_tree = git(root, "hash-object", "-t", "tree", os.devnull).decode("ascii").strip()
+    staged = git(root, "diff-index", "--cached", "--ita-invisible-in-index", "--no-renames",
+                 "--ignore-submodules=none", "--name-only", "-z", empty_tree, "--")
+    staged_paths = set(staged.split(b"\0"))
+    # Old digests lack the membership bit and cannot establish a match.
+    digest = hashlib.sha256(b"index-v2\0")
+    excluded = os.fsencode(DIR)
+    for entry in git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if not entry:
+            continue
+        _, name = entry.split(b"\t", 1)
+        if name == excluded or name.startswith(excluded + b"/"):
+            continue
+        digest.update(b"+" if name in staged_paths else b"-")
+        digest.update(entry + b"\0")
+    return digest.hexdigest()
+
+
 def snapshot(root: Path) -> dict:
     # Git supplies names: ignored files are deliberately excluded. Relay's own
     # files are excluded even if somebody later stages them.
@@ -60,13 +82,12 @@ def snapshot(root: Path) -> dict:
                 paths[name] = {"type": "missing"}
         except OSError as exc:
             raise RelayError(f"无法读取 {name}：{exc}") from exc
-    index_records = [x for x in git(root, "ls-files", "--stage", "-z").split(b"\0") if x]
-    index_records = [x for x in index_records if b"\t" in x and not x.split(b"\t", 1)[1].startswith((DIR + "/").encode())]
+    index = index_digest(root)
     head_proc = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], capture_output=True)
     if head_proc.returncode:
         raise RelayError("仓库没有可用的 HEAD 提交，先创建初始提交再使用。")
     branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).decode("utf-8", "replace").strip() or "(detached)"
-    core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": sha(b"\0".join(index_records)), "files": paths}
+    core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": index, "files": paths}
     core["fingerprint"] = sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
     return core
 

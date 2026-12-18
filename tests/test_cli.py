@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,8 +28,8 @@ class RelayIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+    def git(self, *args, check=True):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=check, capture_output=True)
 
     def relay(self, *args):
         return subprocess.run([sys.executable, "-m", "relay", *args], cwd=self.root, env=self.env,
@@ -74,6 +75,73 @@ class RelayIntegrationTests(unittest.TestCase):
         out = self.relay("resume").stdout
         self.assertIn("检查结果", out)
         self.assertIn("可能过期", out)
+
+    def test_staging_empty_intent_to_add_invalidates_only_earlier_evidence(self):
+        self.save()
+        (self.root / "empty.txt").touch()
+        self.git("add", "-N", "--", "empty.txt")
+        check = ("diff", "--cached", "--quiet", "--", "empty.txt")
+        staged = self.git("ls-files", "--stage", "-z").stdout
+        result = self.relay("record", "--", "git", *check)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.relay("resume").stdout
+        self.assertIn("退出码 0；对应当前快照", before)
+        self.assertEqual(self.relay("resume").stdout, before)
+
+        self.git("add", "--", "empty.txt")
+        self.assertEqual(self.git("ls-files", "--stage", "-z").stdout, staged)
+        self.assertEqual(self.git(*check, check=False).returncode, 1)
+        after = self.relay("resume").stdout
+        self.assertIn("git diff --cached --quiet -- empty.txt: 通过（退出码 0；可能过期", after)
+        self.assertNotIn("对应当前快照", after)
+
+        self.assertEqual(self.relay("record", "--", "git", *check).returncode, 1)
+        updated = self.relay("resume").stdout
+        self.assertIn("退出码 0；可能过期", updated)
+        self.assertIn("退出码 1；对应当前快照", updated)
+
+    def test_index_refresh_preserves_evidence_but_staging_changed_content_does_not(self):
+        app = self.root / "app.py"
+        app.write_bytes(b"value = 2\n")
+        self.save()
+        self.assertEqual(self.relay("record", "--", "git", "diff", "--cached", "--quiet").returncode, 0)
+        self.git("add", "--", "app.py")
+        after = self.relay("resume").stdout
+        self.assertIn("暂存区已变化", after)
+        self.assertNotIn("文件变化：app.py", after)
+        self.assertIn("退出码 0；可能过期", after)
+
+        self.save()
+        self.assertEqual(self.relay("record", "--", "git", "diff", "--quiet").returncode, 0)
+        stat = app.stat()
+        os.utime(app, (stat.st_atime, stat.st_mtime - 60))
+        self.git("update-index", "--refresh")
+        refreshed = self.relay("resume").stdout
+        self.assertIn("未发现变化", refreshed)
+        self.assertIn("退出码 0；对应当前快照", refreshed)
+
+    def test_legacy_empty_file_evidence_is_readable_but_ambiguous(self):
+        (self.root / "empty.txt").touch()
+        self.git("add", "-N", "--", "empty.txt")
+        self.save()
+        self.assertEqual(self.relay("record", "--", "git", "diff", "--cached", "--quiet").returncode, 0)
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        # Reproduce the original stage-only digest, which was identical after git add.
+        saved = data["snapshot"]
+        del saved["fingerprint"]
+        entries = self.git("ls-files", "--stage", "-z").stdout.rstrip(b"\0")
+        saved["index"] = hashlib.sha256(entries).hexdigest()
+        payload = json.dumps(saved, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+        saved["fingerprint"] = data["records"][0]["fingerprint"] = hashlib.sha256(payload).hexdigest()
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+        self.git("add", "--", "empty.txt")
+        result = self.relay("resume")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("完成任务", result.stdout)
+        self.assertIn("git diff --cached --quiet: 通过（退出码 0；可能过期", result.stdout)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), data)
 
     def test_missing_command_and_invalid_checkpoint_are_not_overwritten(self):
         self.save()
