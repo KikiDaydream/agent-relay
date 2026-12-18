@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,13 +31,39 @@ class RelayIntegrationTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
 
-    def relay(self, *args):
-        return subprocess.run([sys.executable, "-m", "relay", *args], cwd=self.root, env=self.env,
+    def relay(self, *args, cwd=None):
+        return subprocess.run([sys.executable, "-m", "relay", *args], cwd=cwd or self.root, env=self.env,
                               capture_output=True, text=True, encoding="utf-8")
 
     def save(self):
         p = self.relay("save", "--goal", "完成任务", "--next", "修复失败", "--done", "已修改代码", "--blocker", "测试失败")
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    def assert_doctor(self, checkpoint, git="ok", cwd=None):
+        path = (cwd or self.root) / ".agent-relay" / "checkpoint.json"
+        if path.is_file():
+            before = path.read_bytes(), path.stat().st_mtime_ns
+        else:
+            before = None
+        result = self.relay("doctor", "--json", cwd=cwd)
+        if before is not None:
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual(result.stderr, "")
+        report = json.loads(result.stdout)
+        healthy = git == "ok" and checkpoint != "error"
+        self.assertEqual(result.returncode, 0 if healthy else 1, report)
+        self.assertIs(report["healthy"], healthy)
+        self.assertEqual([(c["name"], c["status"]) for c in report["checks"]],
+                         [("git", git), ("checkpoint", checkpoint)])
+        if checkpoint == "skipped":
+            self.assertIsNone(report["repository"])
+        else:
+            self.assertEqual(Path(report["repository"]), self.root.resolve())
+
+    def check_data(self, data, expected="error"):
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assert_doctor(expected)
 
     def test_failure_evidence_and_later_untracked_drift(self):
         (self.root / "app.py").write_text("value = 2\n", encoding="utf-8")
@@ -54,6 +81,7 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertIn("文件变化：新文件.txt", after.stdout)
         self.assertIn("可能过期", after.stdout)
         self.assertEqual((self.root / "app.py").read_text(), "value = 2\n")
+        self.assert_doctor("ok")
 
     def test_command_mutating_file_does_not_become_fresh_evidence(self):
         self.save()
@@ -62,6 +90,7 @@ class RelayIntegrationTests(unittest.TestCase):
         output = self.relay("resume").stdout
         self.assertIn("文件变化：app.py", output)
         self.assertIn("执行期间文件变化", output)
+        self.assert_doctor("ok")
 
     def test_staged_change_detected_and_save_preserves_existing_records(self):
         self.save()
@@ -90,20 +119,147 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertFalse((self.root / ".agent-relay").exists())
 
     def test_doctor_reports_missing_and_corrupt_checkpoint_without_modification(self):
-        result = self.relay("doctor", "--json")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        data = json.loads(result.stdout)
-        self.assertTrue(data["healthy"])
-        self.assertEqual(data["checks"][1]["status"], "not_created")
+        self.assert_doctor("not_created")
         self.assertFalse((self.root / ".agent-relay").exists())
+        folder = self.root / ".agent-relay"
+        folder.mkdir()
+        self.assert_doctor("not_created")
+        self.assertEqual(list(folder.iterdir()), [])
         self.save()
-        self.assertTrue(json.loads(self.relay("doctor", "--json").stdout)["healthy"])
+        self.assert_doctor("ok")
+        for content in ("invalid", "[" * 3500 + "]" * 3500):
+            with self.subTest(length=len(content)):
+                (folder / "checkpoint.json").write_text(content, encoding="utf-8")
+                self.assert_doctor("error")
+
+    def test_doctor_checks_command_evidence(self):
+        self.save()
+        result = self.relay("record", "--", sys.executable, "-c", "pass", "")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_doctor("ok")
         checkpoint = self.root / ".agent-relay" / "checkpoint.json"
-        checkpoint.write_text("invalid", encoding="utf-8")
-        result = self.relay("doctor", "--json")
-        self.assertEqual(result.returncode, 1)
-        self.assertFalse(json.loads(result.stdout)["healthy"])
-        self.assertEqual(checkpoint.read_text(encoding="utf-8"), "invalid")
+        data = json.loads(checkpoint.read_bytes())
+        record = data["records"][0]
+        for key in ("changed_during_run", "fingerprint", "exit_code", "command", "recorded_at"):
+            with self.subTest(missing=key):
+                incomplete = record.copy()
+                del incomplete[key]
+                self.check_data(dict(data, records=[incomplete]))
+        for key, values in {
+            "exit_code": [False, True, 0.0, "0"],
+            "changed_during_run": [0, None, "false"],
+            "fingerprint": ["", "0" * 63, "g" * 64],
+            "command": [[], [""], ["python", 123], "python"],
+            "recorded_at": [None, ""],
+            "duration_seconds": [False, -1, "0"],
+        }.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.check_data(dict(data, records=[record, {**record, key: value}]))
+        del record["duration_seconds"]
+        self.check_data(data, "ok")
+
+    def test_doctor_checks_optional_handoff_fields(self):
+        self.save()
+        data = json.loads((self.root / ".agent-relay" / "checkpoint.json").read_bytes())
+        for key in ("done_claims", "blockers"):
+            for value in (None, "text", [123], ["ok", None]):
+                with self.subTest(key=key, value=value):
+                    self.check_data({**data, key: value})
+        self.check_data(dict(data, done_claims=[], blockers=[]), "ok")
+        self.check_data(dict(data, done_claims=[""], blockers=["first", "second"]), "ok")
+        self.check_data(dict(data, saved_at=None))
+        for key in ("done_claims", "blockers", "saved_at"):
+            del data[key]
+        self.check_data(data, "ok")
+        for version in (True, 1.0):
+            with self.subTest(version=version):
+                self.check_data(dict(data, schema_version=version))
+
+    def test_doctor_validates_saved_snapshot_independently_of_worktree(self):
+        self.git("checkout", "-q", "--detach")
+        self.git("init", "-q", "nested")
+        (self.root / "app.py").unlink()
+        self.save()
+        data = json.loads((self.root / ".agent-relay" / "checkpoint.json").read_bytes())
+        saved = data["snapshot"]
+        self.assertEqual(saved["files"]["app.py"]["type"], "missing")
+        self.assertEqual(saved["files"]["nested/"]["type"], "other")
+        (self.root / "app.py").write_text("restored", encoding="utf-8")
+        self.assert_doctor("ok")
+        for key, values in {"branch": ["", None], "head": ["", "z" * 40],
+                            "index": ["", "z" * 64], "fingerprint": ["", "z" * 64]}.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.check_data(dict(data, snapshot={**saved, key: value}))
+        self.check_data(dict(data, snapshot=dict(saved, index="0" * 64)))
+
+    def test_doctor_checks_file_entries_even_with_matching_fingerprint(self):
+        self.save()
+        data = json.loads((self.root / ".agent-relay" / "checkpoint.json").read_bytes())
+        saved = data["snapshot"]
+        file = saved["files"]["app.py"]
+
+        for entry in (None, dict(file, sha256=""), dict(file, sha256="0" * 64)):
+            with self.subTest(damaged_entry=entry):
+                files = {**saved["files"], "app.py": entry}
+                self.check_data(dict(data, snapshot=dict(saved, files=files)))
+
+        def check_files(files, expected="error"):
+            state = dict(saved, files=files, head="a" * 64)
+            del state["fingerprint"]
+            payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
+            state["fingerprint"] = hashlib.sha256(payload).hexdigest()
+            self.check_data(dict(data, snapshot=state), expected)
+
+        link = {"type": "symlink", "target_hash": "a" * 64}
+        check_files({}, "ok")
+        check_files({"sub/链接": link, "app.py": file}, "ok")
+        for entry in (None, {}, {"type": "unknown"}, dict(file, sha256=""), dict(file, executable=1),
+                      {"type": "file", "sha256": "0" * 64}, dict(link, target_hash="x" * 64), {"type": "symlink"}):
+            with self.subTest(entry=entry):
+                check_files({"app.py": entry})
+        names = ["", "/abs", "../app", "dir/../app", "./app", "a//b", "a\0b", ".agent-relay/x"]
+        if os.name == "nt":
+            names.extend(["C:/abs", r"..\app"])
+        for name in names:
+            with self.subTest(name=name):
+                check_files({name: file})
+
+    def test_doctor_reports_obstructed_paths(self):
+        folder = self.root / ".agent-relay"
+        folder.write_bytes(b"occupied")
+        mtime = folder.stat().st_mtime_ns
+        self.assert_doctor("error")
+        self.assertEqual((folder.read_bytes(), folder.stat().st_mtime_ns), (b"occupied", mtime))
+        folder.unlink()
+        checkpoint = folder / "checkpoint.json"
+        checkpoint.mkdir(parents=True)
+        self.assert_doctor("error")
+        self.assertEqual(list(checkpoint.iterdir()), [])
+
+    def test_doctor_reports_unborn_repository(self):
+        self.git("checkout", "-q", "--orphan", "unborn")
+        self.assert_doctor("not_created", git="error")
+        result = self.relay("doctor")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("git: error", result.stdout)
+        self.assertIn("checkpoint: not_created", result.stdout)
+        self.assertFalse((self.root / ".agent-relay").exists())
+
+    def test_doctor_reports_unavailable_repository_in_both_formats(self):
+        with tempfile.TemporaryDirectory() as outside:
+            self.env["GIT_CEILING_DIRECTORIES"] = str(Path(outside).parent)
+            for cwd in (Path(outside), self.root):
+                with self.subTest(cwd=cwd):
+                    if cwd == self.root:
+                        self.env["PATH"] = str(self.root)
+                    self.assert_doctor("skipped", git="error", cwd=cwd)
+                    result = self.relay("doctor", cwd=cwd)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("git: error", result.stdout)
+                    self.assertIn("checkpoint: skipped", result.stdout)
+                    self.assertFalse((cwd / ".agent-relay").exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
     def test_windows_launcher_works_from_another_repository(self):

@@ -36,6 +36,11 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def snapshot_fingerprint(state: dict) -> str:
+    core = {key: state[key] for key in ("branch", "head", "index", "files")}
+    return sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
+
+
 def snapshot(root: Path) -> dict:
     # Git supplies names: ignored files are deliberately excluded. Relay's own
     # files are excluded even if somebody later stages them.
@@ -67,7 +72,7 @@ def snapshot(root: Path) -> dict:
         raise RelayError("仓库没有可用的 HEAD 提交，先创建初始提交再使用。")
     branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).decode("utf-8", "replace").strip() or "(detached)"
     core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": sha(b"\0".join(index_records)), "files": paths}
-    core["fingerprint"] = sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
+    core["fingerprint"] = snapshot_fingerprint(core)
     return core
 
 
@@ -214,6 +219,9 @@ def resume(root: Path) -> int:
 def main(argv=None) -> int:
     try:
         args = parser().parse_args(argv)
+        if args.action == "doctor":
+            from .doctor import doctor
+            return doctor(as_json=args.json)
         root = repo_root()
         if args.action == "save":
             return save(root, args)
@@ -222,9 +230,6 @@ def main(argv=None) -> int:
         if args.action == "ui":
             from .ui import serve
             return serve(root, args.port, open_browser=not args.no_browser)
-        if args.action == "doctor":
-            from .doctor import doctor
-            return doctor(root, as_json=args.json)
         return resume(root)
     except RelayError as exc:
         print(f"relay: {exc}", file=sys.stderr)
