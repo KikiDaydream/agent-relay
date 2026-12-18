@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
 import shlex
+import threading
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
@@ -36,7 +38,15 @@ button,.button{display:inline-block;border:0;border-radius:9px;background:var(--
 """
 
 
-def render(root: Path, token: str, message: str = "") -> str:
+def revision(root: Path) -> str:
+    path = root / ".agent-relay" / "checkpoint.json"
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return "missing"
+
+
+def render(root: Path, token: str, message: str = "", draft: dict | None = None) -> str:
     data = load(root, required=False)
     current = snapshot(root)
     old = data["snapshot"] if data else None
@@ -62,15 +72,17 @@ def render(root: Path, token: str, message: str = "") -> str:
         if old.get("index") != current["index"]: metadata.append("暂存区已变化")
     details = ''.join(f'<li>{esc(item)}</li>' for item in metadata) + files_html
     detail_html = f'<ul class="list">{details}</ul>' if details else '<p class="empty">' + ("保存后可在这里查看变化。" if not data else "没有发现文件、分支或暂存区变化。") + '</p>'
-    claims = '\n'.join(data.get('done_claims', [])) if data else ''
-    blockers = '\n'.join(data.get('blockers', [])) if data else ''
+    claims = draft['done'] if draft is not None else ('\n'.join(data.get('done_claims', [])) if data else '')
+    blockers = draft['blocker'] if draft is not None else ('\n'.join(data.get('blockers', [])) if data else '')
+    goal = draft['goal'] if draft is not None else (data.get('goal', '') if data else '')
+    next_action = draft['next'] if draft is not None else (data.get('next_action', '') if data else '')
     notice = f'<div class="notice" role="alert">{esc(message)}</div>' if message else ''
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Relay · 任务交接</title><style>{STYLE}</style></head>
 <body><header><div class="brand"><span>◈</span> Agent Relay</div><div class="header-note">本地工作区 · 任务交接</div></header><main>
 <div class="intro"><div><div class="eyebrow">WORKSPACE / HANDOFF</div><h1>把工作交接清楚</h1><p class="subtitle">保存当前任务，让下一位接手者知道从哪里继续。</p></div>{status}</div>
 {notice}<div class="grid"><div class="stack"><section class="card"><div class="card-head"><div><h2>任务交接</h2><div class="small">以下内容由填写者提供，尚未独立验证</div></div><span class="pill neutral">自述</span></div>
-<form method="post" action="/save"><input type="hidden" name="token" value="{esc(token)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(data.get('goal', '') if data else '')}">
-<label for="next">下一步</label><input id="next" name="next" required maxlength="4000" placeholder="例如：检查失败的测试" value="{esc(data.get('next_action', '') if data else '')}">
+<form method="post" action="/save"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision(root))}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(goal)}">
+<label for="next">下一步</label><input id="next" name="next" required maxlength="4000" placeholder="例如：检查失败的测试" value="{esc(next_action)}">
 <label for="done">已完成 <span class="small">每行一项</span></label><textarea id="done" name="done" maxlength="8000" placeholder="记录已完成的工作">{esc(claims)}</textarea>
 <label for="blocker">阻碍 <span class="small">每行一项</span></label><textarea id="blocker" name="blocker" maxlength="8000" placeholder="记录未解决的问题">{esc(blockers)}</textarea>
 <div class="actions"><button type="submit">保存交接</button><span class="small">保存当前工作区快照</span></div></form></section>
@@ -87,6 +99,7 @@ class RelayServer(ThreadingHTTPServer):
     def __init__(self, root: Path, port: int = 0):
         self.root = root
         self.token = secrets.token_urlsafe(32)
+        self.save_lock = threading.RLock()
         super().__init__(("127.0.0.1", port), Handler)
 
 
@@ -116,7 +129,8 @@ class Handler(BaseHTTPRequestHandler):
         if urlsplit(self.path).path != "/":
             return self.respond("Not found", 404)
         try:
-            self.respond(render(self.server.root, self.server.token))
+            with self.server.save_lock:
+                self.respond(render(self.server.root, self.server.token))
         except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
             self.respond(f"<p>无法读取交接：{esc(exc)}</p>", 500)
 
@@ -141,7 +155,11 @@ class Handler(BaseHTTPRequestHandler):
             if len(goal) > 4000 or len(next_action) > 4000 or any(len(data.get(k, [""])[0]) > 8000 for k in ("done", "blocker")):
                 return self.respond("Input too long", 400)
             lines = lambda key: [line.strip() for line in data.get(key, [""])[0].splitlines() if line.strip()]
-            save(self.server.root, argparse.Namespace(goal=goal, next_action=next_action, done=lines("done"), blocker=lines("blocker")))
+            draft = {key: data.get(key, [""])[0] for key in ("goal", "next", "done", "blocker")}
+            with self.server.save_lock:
+                if data.get("revision", [""])[0] != revision(self.server.root):
+                    return self.respond(render(self.server.root, self.server.token, "交接已被其他窗口修改。已保留你的输入；请核对后再次保存。", draft), 409)
+                save(self.server.root, argparse.Namespace(goal=goal, next_action=next_action, done=lines("done"), blocker=lines("blocker")))
             self.send_response(303)
             self.send_header("Location", "/")
             self.send_header("Content-Length", "0")

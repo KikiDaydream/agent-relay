@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 import sys
 
 from relay.cli import record, save
-from relay.ui import RelayServer
+from relay.ui import RelayServer, revision
 
 
 class BrowserUITests(unittest.TestCase):
@@ -47,7 +47,7 @@ class BrowserUITests(unittest.TestCase):
         status, page = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("尚未保存", page)
-        body = urlencode({"token": self.server.token, "goal": "修复缓存", "next": "检查测试", "done": "修改一\n修改二", "blocker": "失败"})
+        body = urlencode({"token": self.server.token, "revision": revision(self.root), "goal": "修复缓存", "next": "检查测试", "done": "修改一\n修改二", "blocker": "失败"})
         status, _ = self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(status, 303)
         self.assertTrue((self.root / ".agent-relay" / "checkpoint.json").exists())
@@ -61,7 +61,7 @@ class BrowserUITests(unittest.TestCase):
         self.assertIn("app.py", page)
 
     def test_rejects_cross_origin_and_escapes_untrusted_text(self):
-        body = urlencode({"token": self.server.token, "goal": "<script>alert(1)</script>", "next": "测试"})
+        body = urlencode({"token": self.server.token, "revision": revision(self.root), "goal": "<script>alert(1)</script>", "next": "测试"})
         status, _ = self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://example.invalid"})
         self.assertEqual(status, 403)
         bad = urlencode({"token": "wrong", "goal": "x", "next": "y"})
@@ -74,6 +74,20 @@ class BrowserUITests(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
         status, _ = self.request("GET", "/", headers={"Host": "evil.example"})
         self.assertEqual(status, 403)
+
+    def test_second_tab_does_not_overwrite_newer_handoff(self):
+        old = revision(self.root)
+        def submit(goal):
+            body = urlencode({"token": self.server.token, "revision": old, "goal": goal, "next": "继续"})
+            return self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(submit("第一个窗口")[0], 303)
+        status, page = submit("第二个窗口的输入")
+        self.assertEqual(status, 409)
+        self.assertIn("交接已被其他窗口修改", page)
+        self.assertIn("第二个窗口的输入", page)
+        _, saved = self.request("GET", "/")
+        self.assertIn("第一个窗口", saved)
+        self.assertNotIn("第二个窗口的输入", saved)
 
     def test_shows_recorded_failure_and_when_it_becomes_stale(self):
         save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
