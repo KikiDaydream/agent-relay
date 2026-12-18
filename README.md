@@ -18,6 +18,8 @@ relay record -- python -m unittest
 relay resume
 ```
 
+遇到问题时，可运行 `relay doctor` 检查当前 Git 仓库和本地交接记录；`relay doctor --json` 输出结构化结果。没有交接记录是正常的首次使用状态；损坏记录会报告错误且不会被修改。诊断结果不代表测试通过。
+
 ### 本地网页界面
 
 在需要交接的 Git 仓库中运行：

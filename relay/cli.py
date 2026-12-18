@@ -132,6 +132,8 @@ def parser() -> argparse.ArgumentParser:
     ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
     ui.add_argument("--port", type=int, default=0, help="本地端口，默认自动选择")
     ui.add_argument("--no-browser", action="store_true", help="只打印地址，不自动打开浏览器")
+    doctor_parser = sub.add_parser("doctor", help="检查当前仓库和交接记录是否可用")
+    doctor_parser.add_argument("--json", action="store_true", help="输出结构化检查结果")
     return p
 
 
@@ -220,6 +222,9 @@ def main(argv=None) -> int:
         if args.action == "ui":
             from .ui import serve
             return serve(root, args.port, open_browser=not args.no_browser)
+        if args.action == "doctor":
+            from .doctor import doctor
+            return doctor(root, as_json=args.json)
         return resume(root)
     except RelayError as exc:
         print(f"relay: {exc}", file=sys.stderr)

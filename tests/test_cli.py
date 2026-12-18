@@ -89,6 +89,22 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual(self.relay("save", "--goal", "x").returncode, 2)
         self.assertFalse((self.root / ".agent-relay").exists())
 
+    def test_doctor_reports_missing_and_corrupt_checkpoint_without_modification(self):
+        result = self.relay("doctor", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertTrue(data["healthy"])
+        self.assertEqual(data["checks"][1]["status"], "not_created")
+        self.assertFalse((self.root / ".agent-relay").exists())
+        self.save()
+        self.assertTrue(json.loads(self.relay("doctor", "--json").stdout)["healthy"])
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        checkpoint.write_text("invalid", encoding="utf-8")
+        result = self.relay("doctor", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(json.loads(result.stdout)["healthy"])
+        self.assertEqual(checkpoint.read_text(encoding="utf-8"), "invalid")
+
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
     def test_windows_launcher_works_from_another_repository(self):
         p = subprocess.run(["cmd.exe", "/d", "/c", str(PROJECT / "relay.cmd"), "save", "--goal", "demo", "--next", "continue"],
