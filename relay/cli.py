@@ -129,6 +129,9 @@ def parser() -> argparse.ArgumentParser:
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
     sub.add_parser("resume", help="显示交接和 Git 状态变化")
+    ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
+    ui.add_argument("--port", type=int, default=0, help="本地端口，默认自动选择")
+    ui.add_argument("--no-browser", action="store_true", help="只打印地址，不自动打开浏览器")
     return p
 
 
@@ -214,6 +217,9 @@ def main(argv=None) -> int:
             return save(root, args)
         if args.action == "record":
             return record(root, args)
+        if args.action == "ui":
+            from .ui import serve
+            return serve(root, args.port, open_browser=not args.no_browser)
         return resume(root)
     except RelayError as exc:
         print(f"relay: {exc}", file=sys.stderr)
