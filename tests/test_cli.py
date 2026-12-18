@@ -89,6 +89,22 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual(self.relay("save", "--goal", "x").returncode, 2)
         self.assertFalse((self.root / ".agent-relay").exists())
 
+    def test_resume_json_reports_self_reported_and_stale_evidence(self):
+        self.save()
+        self.assertEqual(self.relay("record", "--", sys.executable, "-c", "import sys; sys.exit(7)").returncode, 1)
+        result = self.relay("resume", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["self_reported"]["goal"], "完成任务")
+        self.assertEqual(data["records"][0]["exit_code"], 7)
+        self.assertTrue(data["records"][0]["current"])
+        self.assertFalse(data["git"]["drifted"])
+        (self.root / "新文件.txt").write_text("变化", encoding="utf-8")
+        data = json.loads(self.relay("resume", "--json").stdout)
+        self.assertTrue(data["git"]["drifted"])
+        self.assertEqual(data["git"]["changed_files"], ["新文件.txt"])
+        self.assertFalse(data["records"][0]["current"])
+
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
     def test_windows_launcher_works_from_another_repository(self):
         p = subprocess.run(["cmd.exe", "/d", "/c", str(PROJECT / "relay.cmd"), "save", "--goal", "demo", "--next", "continue"],

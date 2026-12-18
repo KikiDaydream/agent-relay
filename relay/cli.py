@@ -128,7 +128,8 @@ def parser() -> argparse.ArgumentParser:
     list_arg(s, "--blocker", "阻碍，可重复")
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
-    sub.add_parser("resume", help="显示交接和 Git 状态变化")
+    resume_parser = sub.add_parser("resume", help="显示交接和 Git 状态变化")
+    resume_parser.add_argument("--json", action="store_true", help="输出结构化交接数据")
     ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
     ui.add_argument("--port", type=int, default=0, help="本地端口，默认自动选择")
     ui.add_argument("--no-browser", action="store_true", help="只打印地址，不自动打开浏览器")
@@ -173,12 +174,30 @@ def record(root: Path, args) -> int:
     return 0 if proc.returncode == 0 else 1
 
 
-def resume(root: Path) -> int:
+def resume(root: Path, as_json: bool = False) -> int:
     data = load(root)
     saved = data["snapshot"]
     current = snapshot(root)
     oldfiles, newfiles = saved.get("files", {}), current["files"]
     changed = sorted(n for n in set(oldfiles) | set(newfiles) if oldfiles.get(n) != newfiles.get(n))
+    if as_json:
+        records = []
+        for rec in data["records"]:
+            records.append({"command": rec["command"], "exit_code": rec["exit_code"],
+                            "recorded_at": rec["recorded_at"],
+                            "current": rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run"),
+                            "changed_during_run": rec.get("changed_during_run", False)})
+        result = {"schema_version": 1, "saved_at": data.get("saved_at"),
+                  "self_reported": {"goal": data["goal"], "next_action": data["next_action"],
+                                    "done": data.get("done_claims", []), "blockers": data.get("blockers", [])},
+                  "git": {"branch": current["branch"], "head": current["head"],
+                          "drifted": current["fingerprint"] != saved.get("fingerprint"),
+                          "branch_changed": saved.get("branch") != current["branch"],
+                          "head_changed": saved.get("head") != current["head"],
+                          "index_changed": saved.get("index") != current["index"],
+                          "changed_files": changed}, "records": records}
+        print(json.dumps(result, ensure_ascii=True))
+        return 0
     print("# Agent Relay 交接\n")
     print(f"目标（自述，未验证）：{data['goal']}\n下一步（自述，未验证）：{data['next_action']}")
     for title, key in (("已完成（自述，未验证）", "done_claims"), ("阻碍（自述，未验证）", "blockers")):
@@ -220,7 +239,7 @@ def main(argv=None) -> int:
         if args.action == "ui":
             from .ui import serve
             return serve(root, args.port, open_browser=not args.no_browser)
-        return resume(root)
+        return resume(root, as_json=args.json)
     except RelayError as exc:
         print(f"relay: {exc}", file=sys.stderr)
         return 2
