@@ -40,7 +40,9 @@ relay ui
 
 即使文件内容都是零字节，`git add -N`（意向添加）和 `git add`（正式暂存）也会产生不同的快照。仅刷新索引中的时间戳不会使记录过期。旧版交接只记录了 stage 摘要，无法区分这两种状态。若旧摘要仍匹配，命令行和网页会提示“旧格式无法确认”。重新保存可建立新的比较基准，历史命令和退出码会保留。要取得对应当前快照的结果，请用 `relay record` 重新执行验证命令。
 
-每次快照通过 `git rev-parse --git-path index` 定位索引，在系统临时目录复制一份，供内部 `GIT_INDEX_FILE` 使用。文件清单、`ls-files --stage -z` 和空树比较读取同一份索引。需要临时空间容纳索引副本。分支、提交和工作树文件仍分别读取，整个仓库没有加锁。
+每次快照通过 `git rev-parse --git-path index` 定位索引。文件清单、`ls-files --stage -z` 和空树比较通过内部 `GIT_INDEX_FILE` 读取同一份临时副本。分支、提交和工作树文件仍分别读取，整个仓库没有加锁。
+
+副本需要可写的临时空间。Relay 会先解析系统临时目录的真实位置，包括符号链接和 Windows 目录联接。若该目录位于工作树中 Git 可枚举的位置，Relay 会用 `git rev-parse --absolute-git-dir` 定位本工作树的管理目录，在其中创建私有目录，避免并发的 `git add -A` 暂存副本。若无法安全创建，快照会报错。管理目录只读时，请将 `TMPDIR`、`TEMP` 或 `TMP` 设为工作树外可写的目录。
 
 Git 还需支持 `hash-object -t tree` 和 `git --no-replace-objects diff-index --cached --ita-invisible-in-index`。只有内部空树比较禁用对象替换，用户命令沿用原环境。`--ita-invisible-in-index` 是 Git 的[实验性选项](https://git-scm.com/docs/git-diff-index)。如果 Git 拒绝选项，错误会列出失败的命令和参数，CLI 返回 2，交接不会被覆盖。若 `record` 在命令前取快照失败，命令不会启动。若在命令后失败，命令已经执行，但不会追加记录。
 

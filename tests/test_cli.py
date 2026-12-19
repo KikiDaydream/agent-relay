@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -184,6 +184,122 @@ class RelayIntegrationTests(unittest.TestCase):
                 self.assertEqual(before == after, split)
                 self.assertEqual(self.git(*check, check=False).returncode, 0 if split else 1)
                 self.assertEqual(path.read_bytes(), original)
+
+    def test_index_copy_is_invisible_to_overlapping_snapshot_and_git_add(self):
+        scratch = self.root / "local-temp"
+        scratch.mkdir()
+        clean = cli.snapshot(self.root)
+        original = (self.root / ".git" / "index").read_bytes()
+        git = cli.git
+        copies = []
+
+        def overlap(root, *args, **kwargs):
+            if "--others" in args:
+                copy = kwargs["index_file"]
+                copies.append(copy)
+                self.assertEqual(copy.read_bytes(), original)
+                if len(copies) == 1:
+                    # Pause the first snapshot after copying. Both the second
+                    # reader and an independent Git writer run before cleanup.
+                    self.assertEqual(cli.snapshot(root), clean)
+                    self.assertTrue(copy.exists())
+                    self.assertEqual(self.git("ls-files", "--others", "-z").stdout, b"")
+                    self.git("add", "-A")
+                    self.assertEqual(self.git("diff", "--cached", "--name-only", "-z").stdout, b"")
+            return git(root, *args, **kwargs)
+
+        with patch.object(tempfile, "tempdir", str(scratch)), patch.object(cli, "git", overlap):
+            self.assertEqual(cli.snapshot(self.root), clean)
+        self.assertEqual(len(copies), 2)
+        self.assertTrue(all(not p.parent.exists() for p in copies))
+        self.assertEqual(self.git("status", "--porcelain").stdout, b"")
+        self.assertFalse(list(scratch.iterdir()))
+
+        # A case-insensitive mount can preserve the caller's spelling on WSL.
+        alias = self.root.with_name(self.root.name.upper())
+        if alias.exists() and alias.samefile(self.root):
+            with patch.object(tempfile, "tempdir", str(alias / scratch.name)):
+                with cli.index_temp_directory(self.root) as folder:
+                    self.assertTrue(Path(folder).parent.samefile(self.root / ".git"))
+
+    def test_index_copy_resolves_external_temp_alias_before_record(self):
+        scratch = self.root / "local-temp"
+        scratch.mkdir()
+        with tempfile.TemporaryDirectory() as outside, ExitStack() as cleanup:
+            alias = Path(outside) / "redirected"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(scratch), str(alias))
+                cleanup.callback(alias.rmdir)
+            else:
+                alias.symlink_to(scratch, target_is_directory=True)
+                cleanup.callback(alias.unlink)
+            self.assertEqual(alias.resolve(), scratch.resolve())
+            self.env.update(TMPDIR=str(alias), TMP=str(alias), TEMP=str(alias))
+            self.save()
+            before = self.relay("resume")
+            self.assertEqual(before.returncode, 0, before.stderr)
+            self.assertIn("未发现变化", before.stdout)
+            self.assertEqual(self.relay("resume").stdout, before.stdout)
+            result = self.relay("record", "--", "git", "diff", "--cached", "--quiet", "--", "empty")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(cli.path_for(self.root).read_bytes())
+            self.assertEqual(list(data["snapshot"]["files"]), ["app.py"])
+            self.assertEqual(data["records"][0]["exit_code"], 0)
+            self.assertIs(data["records"][0]["changed_during_run"], False)
+            self.assertFalse(list(scratch.iterdir()))
+
+    def test_index_copy_uses_linked_worktree_admin_with_alternate_split_index(self):
+        with tempfile.TemporaryDirectory() as parent:
+            linked = Path(parent) / "linked"
+            self.git("worktree", "add", "-q", "--detach", str(linked), "HEAD")
+            self.assertTrue((linked / ".git").is_file())
+            admin = Path(os.fsdecode(cli.git(linked, "rev-parse", "--absolute-git-dir").strip())).resolve()
+            alternate = Path(parent) / "alternate index"
+            with patch.dict(os.environ, GIT_INDEX_FILE=str(alternate)):
+                cli.git(linked, "read-tree", "HEAD")
+                cli.git(linked, "update-index", "--split-index")
+                (linked / "empty").touch()
+                cli.git(linked, "add", "-N", "--", "empty")
+                original = alternate.read_bytes()
+                with patch.object(tempfile, "tempdir", str(linked)):
+                    with cli.index_temp_directory(linked) as folder:
+                        self.assertEqual(Path(folder).parent, admin)
+                    intent = cli.snapshot(linked)
+                    self.assertEqual(alternate.read_bytes(), original)
+                    cli.git(linked, "add", "--", "empty")
+                    self.assertNotEqual(cli.snapshot(linked)["index"], intent["index"])
+            self.assertFalse(list(admin.glob("relay-index-*")))
+
+    def test_index_copy_prefers_external_temp_and_fails_safely_if_admin_is_read_only(self):
+        self.save()
+        path = cli.path_for(self.root)
+        original = path.read_bytes()
+        index = self.root / ".git" / "index"
+        contents = index.read_bytes()
+        with tempfile.TemporaryDirectory() as outside:
+            with patch.object(tempfile, "tempdir", outside), cli.index_temp_directory(self.root) as folder:
+                self.assertEqual(Path(folder).parent, Path(outside).resolve())
+        error = io.StringIO()
+        with patch.object(tempfile, "tempdir", str(self.root)), patch.object(cli, "repo_root", return_value=self.root):
+            with patch.object(tempfile, "TemporaryDirectory", side_effect=PermissionError("read-only")) as create:
+                with redirect_stderr(error):
+                    self.assertEqual(cli.main(["save", "--next", "新任务"]), 2)
+                create.assert_called_once_with(prefix="relay-index-", dir=index.parent.resolve())
+        self.assertIn("无法安全创建索引副本", error.getvalue())
+        self.assertEqual(index.read_bytes(), contents)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_index_copy_rejects_a_git_directory_visible_in_the_worktree(self):
+        nested = self.root / "nested"
+        nested.mkdir()
+        admin = nested / "metadata"
+        cli.git(nested, "init", "-q", "--separate-git-dir", str(admin))
+        self.assertIn(b"metadata/HEAD", cli.git(nested, "ls-files", "--others", "-z").split(b"\0"))
+        with patch.object(tempfile, "tempdir", str(nested)), patch.object(tempfile, "TemporaryDirectory") as create:
+            with self.assertRaisesRegex(cli.RelayError, "无法安全存放索引副本"):
+                cli.read_index(nested)
+            create.assert_not_called()
 
     def test_stage_mode_object_gitlink_and_raw_paths_are_distinct(self):
         name = "-中文 空格" if os.name == "nt" else "-中文 空格\t换\n行"
