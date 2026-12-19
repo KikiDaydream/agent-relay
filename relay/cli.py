@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -9,12 +10,25 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 VERSION = 1
 DIR = ".agent-relay"
+_checkpoint_mutex = threading.Lock()
+
+
 class RelayError(Exception):
+    pass
+
+
+class StaleCheckpoint(RelayError):
     pass
 
 
@@ -79,26 +93,59 @@ def path_for(root: Path) -> Path:
     return root / DIR / "checkpoint.json"
 
 
-def load(root: Path, required: bool = True) -> dict | None:
-    p = path_for(root)
-    if not p.exists():
-        if required:
-            raise RelayError("没有交接记录，请先运行 relay save。")
-        return None
+def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        raw = path_for(root).read_bytes()
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict) or data.get("schema_version") != VERSION or not isinstance(data.get("snapshot"), dict) or not isinstance(data.get("records"), list):
             raise ValueError("不支持的格式或版本")
-        return data
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return data, sha(raw)
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError) as exc:
         raise RelayError(f"交接记录无法读取，未覆盖原文件：{exc}") from exc
 
 
-def write(root: Path, data: dict) -> None:
+@contextmanager
+def _locked_checkpoint(root: Path, *, read_only: bool = False):
+    """Serialize Relay readers and writers, including open files that block replace on Windows."""
     folder = root / DIR
     if folder.is_symlink():
         raise RelayError("交接目录不能是符号链接。")
-    folder.mkdir(exist_ok=True)
+    if not read_only:
+        folder.mkdir(exist_ok=True)
+    # Keep the lock file in place: replacing the checkpoint changes its file identity.
+    lock = folder / "checkpoint.lock"
+    if lock.is_symlink():
+        raise RelayError("交接锁不能是符号链接。")
+    if read_only and not lock.exists():
+        # Older checkpoints have no lock. Read one atomic file version without
+        # creating anything in a potentially read-only repository.
+        yield _read_checkpoint(root)
+        return
+    with _checkpoint_mutex, lock.open("rb" if read_only else "a+b") as handle:
+        if os.name == "nt":
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
+        # Closing the handle releases the OS lock even on an exception.
+        yield _read_checkpoint(root)
+
+
+def load_versioned(root: Path, required: bool = True) -> tuple[dict | None, str]:
+    with _locked_checkpoint(root, read_only=True) as (data, revision):
+        if required and data is None:
+            raise RelayError("没有交接记录，请先运行 relay save。")
+        return data, revision
+
+
+def load(root: Path, required: bool = True) -> dict | None:
+    return load_versioned(root, required)[0]
+
+
+def _write_checkpoint(root: Path, data: dict) -> None:
+    folder = root / DIR
     target = path_for(root)
     if target.is_symlink():
         raise RelayError("交接记录不能是符号链接。")
@@ -135,23 +182,29 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def save(root: Path, args) -> int:
-    previous = load(root, required=False)
-    goal = args.goal if args.goal is not None else (previous or {}).get("goal")
-    next_action = args.next_action if args.next_action is not None else (previous or {}).get("next_action")
-    if not goal or not next_action:
+def save(root: Path, args, *, expected_revision: str | None = None) -> int:
+    if not (args.goal and args.next_action) and not path_for(root).exists():
         raise RelayError("首次保存需要 --goal 和 --next。")
-    data = {"schema_version": VERSION, "saved_at": now(), "goal": goal, "next_action": next_action,
-            "done_claims": args.done if args.done is not None else (previous or {}).get("done_claims", []),
-            "blockers": args.blocker if args.blocker is not None else (previous or {}).get("blockers", []),
-            "snapshot": snapshot(root), "records": (previous or {}).get("records", [])}
-    write(root, data)
+    current = snapshot(root)
+    with _locked_checkpoint(root) as (previous, revision):
+        if expected_revision is not None and revision != expected_revision:
+            raise StaleCheckpoint("交接记录已被修改。")
+        previous = previous or {}
+        goal = args.goal if args.goal is not None else previous.get("goal")
+        next_action = args.next_action if args.next_action is not None else previous.get("next_action")
+        if not goal or not next_action:
+            raise RelayError("首次保存需要 --goal 和 --next。")
+        data = {"schema_version": VERSION, "saved_at": now(), "goal": goal, "next_action": next_action,
+                "done_claims": args.done if args.done is not None else previous.get("done_claims", []),
+                "blockers": args.blocker if args.blocker is not None else previous.get("blockers", []),
+                "snapshot": current, "records": previous.get("records", [])}
+        _write_checkpoint(root, data)
     print(f"交接已保存：{path_for(root)}")
     return 0
 
 
 def record(root: Path, args) -> int:
-    data = load(root)
+    _, expected_revision = load_versioned(root)
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
         raise RelayError("请提供命令，例如 relay record -- python check.py。")
@@ -162,13 +215,14 @@ def record(root: Path, args) -> int:
     except OSError as exc:
         raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
     after = snapshot(root)
-    # Do not silently overwrite a newer handoff if another writer changed it.
-    if load(root) != data:
-        raise RelayError("执行期间交接记录被其他进程修改；未覆盖，请重新核对。")
-    data["records"].append({"command": command, "exit_code": proc.returncode, "recorded_at": now(),
-                            "duration_seconds": round(time.monotonic() - start, 3),
-                            "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]})
-    write(root, data)
+    entry = {"command": command, "exit_code": proc.returncode, "recorded_at": now(),
+             "duration_seconds": round(time.monotonic() - start, 3),
+             "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]}
+    with _locked_checkpoint(root) as (data, revision):
+        if revision != expected_revision:
+            raise StaleCheckpoint("执行期间交接记录被其他进程修改；未覆盖，请重新核对。")
+        data["records"].append(entry)
+        _write_checkpoint(root, data)
     print(f"已记录退出码 {proc.returncode}。", flush=True)
     return 0 if proc.returncode == 0 else 1
 
