@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,9 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from relay import cli, ui
+
+# A paused HTTP request must outlive the other client's Git/CLI subprocesses.
+PROCESS_TIMEOUT = 30
 
 
 def save_during_replace(root, contended):
@@ -65,7 +69,7 @@ class HandoffForm(HTMLParser):
             self.textarea = None
 
 
-class BrowserUITests(unittest.TestCase):
+class RelayTestCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -92,7 +96,8 @@ class BrowserUITests(unittest.TestCase):
         return server
 
     def request(self, method, path, body=None, headers=None, server=None):
-        conn = http.client.HTTPConnection("127.0.0.1", (server or self.server).server_port, timeout=10)
+        conn = http.client.HTTPConnection("127.0.0.1", (server or self.server).server_port,
+                                          timeout=2 * PROCESS_TIMEOUT)
         try:
             conn.request(method, path, body, headers or {})
             response = conn.getresponse()
@@ -117,7 +122,7 @@ class BrowserUITests(unittest.TestCase):
     def relay(self, *args, expected=0):
         env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONIOENCODING="utf-8")
         result = subprocess.run([sys.executable, "-B", "-m", "relay", *args], cwd=self.root, env=env,
-                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+                                capture_output=True, text=True, encoding="utf-8", timeout=PROCESS_TIMEOUT)
         self.assertEqual(result.returncode, expected, result.stderr)
         return result
 
@@ -132,22 +137,25 @@ class BrowserUITests(unittest.TestCase):
                 value = original(*args, **kwargs)
             if not reached.is_set():
                 reached.set()
-                if not release.wait(15):
+                if not release.wait(PROCESS_TIMEOUT + 5):
                     raise AssertionError(f"Timed out waiting to release {name}")
             return value if after else original(*args, **kwargs)
 
         with ThreadPoolExecutor(1) as pool, patch.object(module, name, paused):
             result = pool.submit(request)
             try:
-                self.assertTrue(reached.wait(10), f"Did not reach {name}")
+                self.assertTrue(reached.wait(PROCESS_TIMEOUT), f"Did not reach {name}")
                 yield result
             finally:
                 release.set()
 
+
+class BrowserUITests(RelayTestCase):
     def test_empty_save_and_detect_drift(self):
         status, page = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("尚未保存", page)
+        self.assertIn('autocomplete="off"', page)
         form = self.form(page)
         form.update(goal="修复缓存", next="检查测试", done="修改一\n修改二", blocker="失败")
         self.assertEqual(self.post(form)[0], 303)
@@ -206,6 +214,45 @@ class BrowserUITests(unittest.TestCase):
                 self.assertEqual(self.post(dict(stale, goal="草稿", next="新步骤"))[0], 409)
                 self.assertEqual(self.get_form()["goal"], goal + "B")
 
+    def test_read_only_lock_allows_resume_and_get(self):
+        self.relay("save", "--goal", "任务", "--next", "继续")
+        expected = self.get_form()
+        lock = self.root / cli.DIR / "checkpoint.lock"
+        mode = lock.stat().st_mode
+        self.addCleanup(lock.chmod, mode)
+        lock.chmod(stat.S_IREAD)
+        with self.subTest(reader="GET"):
+            self.assertEqual(self.get_form(), expected)
+        with self.subTest(reader="resume"):
+            self.assertIn("任务", self.relay("resume").stdout)
+        if not os.access(lock, os.W_OK):
+            self.relay("save", "--goal", "不可写", expected=2)
+            self.assertEqual(self.post(dict(expected, goal="不可写"))[0], 400)
+            self.assertEqual(self.get_form(), expected)
+
+    def test_readers_do_not_create_missing_lock_or_hide_bad_data(self):
+        self.relay("save", "--goal", "任务", "--next", "继续")
+        expected = self.get_form()
+        folder = self.root / cli.DIR
+        lock = folder / "checkpoint.lock"
+        lock.unlink()
+        mode = folder.stat().st_mode
+        try:
+            folder.chmod(0o555)
+            self.assertEqual(self.get_form(), expected)
+            self.assertIn("任务", self.relay("resume").stdout)
+            if not os.access(folder, os.W_OK):
+                self.relay("save", "--goal", "不可写", expected=2)
+                self.assertEqual(self.post(dict(expected, goal="不可写"))[0], 400)
+                self.assertEqual(self.get_form(), expected)
+            self.assertFalse(lock.exists())
+        finally:
+            folder.chmod(mode)
+        cli.path_for(self.root).write_text("not json", encoding="utf-8")
+        self.assertEqual(self.request("GET", "/")[0], 500)
+        self.assertIn("交接记录无法读取", self.relay("resume", expected=2).stderr)
+        self.assertFalse(lock.exists())
+
     def test_update_during_conflict_render_requires_another_review(self):
         stale = dict(self.get_form(), goal="草稿", next="继续")
         self.relay("save", "--goal", "第一版", "--next", "继续")
@@ -218,6 +265,38 @@ class BrowserUITests(unittest.TestCase):
         self.assertEqual(self.form(page), dict(stale, revision=first["revision"]))
         self.assertEqual(self.post(self.form(page))[0], 409)
         self.assertEqual(self.get_form()["goal"], "第二版")
+
+    def test_invalid_conflict_retry_keeps_comparison_and_revision(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                original = self.get_form()
+                saved = {k: f'已存{changed}-{k}<&"' for k in ("goal", "next", "done", "blocker")}
+                self.assertEqual(self.post({**original, **saved})[0], 303)
+                draft = {k: f'草稿{k}</textarea>&"' for k in saved}
+                status, page = self.post({**original, **draft})
+                self.assertEqual(status, 409)
+                invalid = dict(self.form(page), goal="  ")
+                if changed:
+                    self.relay("save", "--next", "更新<&>")
+                    saved["next"] = "更新<&>"
+                status, page = self.post(invalid)
+                self.assertEqual(status, 400)
+                self.assertEqual(self.form(page), invalid)
+                for text in ("请填写", "已保存内容", "你的草稿", "确认覆盖并保存", "保留命令记录"):
+                    self.assertIn(text, page)
+                for value in (*saved.values(), draft["done"], draft["blocker"]):
+                    self.assertIn(escape(value), page)
+                    self.assertNotIn(value, page)
+                corrected = dict(self.form(page), goal="改正")
+                status, page = self.post(corrected)
+                if changed:
+                    self.assertEqual(status, 409)
+                    self.assertEqual(self.get_form()["next"], saved["next"])
+                    self.assertEqual(self.post(self.form(page))[0], 303)
+                else:
+                    self.assertEqual(status, 303)
+                current = self.get_form()
+                self.assertEqual(current, dict(corrected, revision=current["revision"]))
 
     def test_validation_error_keeps_draft_and_its_revision(self):
         self.relay("save", "--goal", "A", "--next", "继续")
@@ -254,10 +333,10 @@ class BrowserUITests(unittest.TestCase):
         child = ctx.Process(target=save_during_replace, args=(self.root, contended))
         with self.pause_request(os, "replace", lambda: self.post(draft)) as saving:
             child.start()
-            self.addCleanup(child.join, 10)
-            self.assertTrue(contended.wait(8), "CLI did not contend for the web writer's lock")
+            self.addCleanup(child.join, PROCESS_TIMEOUT)
+            self.assertTrue(contended.wait(PROCESS_TIMEOUT), "CLI did not contend for the web writer's lock")
         self.assertEqual(saving.result()[0], 303)
-        child.join(10)
+        child.join(PROCESS_TIMEOUT)
         self.assertEqual(child.exitcode, 0)
         current = self.get_form()
         self.assertEqual((current["goal"], current["next"]), ("B", "CLI"))
@@ -306,8 +385,14 @@ class BrowserUITests(unittest.TestCase):
         self.assertEqual(self.post(sized(empty, 32768))[0], 303)
         status, page = self.post(sized(empty, 32740))
         self.assertEqual(status, 409)
+        self.assertEqual(self.post(self.form(page))[0], 303)
+        status, page = self.post(sized(empty, 32768))
+        self.assertEqual(status, 409)
         retry = self.form(page)
-        self.assertEqual(self.post(retry)[0], 303)
+        status, page = self.post(dict(retry, next=" "))
+        self.assertEqual(status, 400)
+        self.assertIn("确认覆盖并保存", page)
+        self.assertEqual(self.post(dict(self.form(page), next=retry["next"]))[0], 303)
         current = self.get_form()
         self.assertEqual(self.post(sized(current, 32769))[0], 400)
         self.assertEqual(self.post(sized(empty, 32769))[0], 400)

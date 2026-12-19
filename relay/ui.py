@@ -75,11 +75,16 @@ def render(root: Path, token: str, *, draft: dict | None = None, error: str = ""
     fields = draft if draft is not None else saved
     comparison = ""
     if draft is not None:
+        stale = revision != draft["revision"]
         if error:
             # A validation failure cannot authorize overwriting a newer checkpoint.
             revision = draft["revision"]
+            if stale:
+                error += "交接记录已有更新，更正后提交仍需重新核对。"
         else:
-            error = "交接已被其他窗口或命令行修改。请对照已保存内容编辑草稿。再次保存将用草稿覆盖已保存的四项内容，保留命令记录。"
+            error = "交接已被其他窗口或命令行修改。"
+        if data or stale:
+            error += "请对照已保存内容编辑草稿。确认保存将用草稿覆盖已保存的四项内容，保留命令记录。"
             rows = "".join(f'<div class="row"><div class="label">{label}</div><div class="saved">{esc(saved[key]) or "（空）"}</div></div>'
                            for key, label in FIELDS.items())
             comparison = f'<section class="card"><h2>已保存内容</h2><div class="rows">{rows}</div></section>'
@@ -88,7 +93,7 @@ def render(root: Path, token: str, *, draft: dict | None = None, error: str = ""
 <body><header><div class="brand"><span>◈</span> Agent Relay</div><div class="header-note">本地工作区 · 任务交接</div></header><main>
 <div class="intro"><div><div class="eyebrow">WORKSPACE / HANDOFF</div><h1>把工作交接清楚</h1><p class="subtitle">保存当前任务，让下一位接手者知道从哪里继续。</p></div>{status}</div>
 {notice}<div class="grid"><div class="stack"><section class="card"><div class="card-head"><div><h2>{"你的草稿" if draft else "任务交接"}</h2><div class="small">以下内容由填写者提供，尚未独立验证</div></div><span class="pill neutral">自述</span></div>
-<form method="post" action="/save"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(fields['goal'])}">
+<form method="post" action="/save" autocomplete="off"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(fields['goal'])}">
 <label for="next">下一步</label><input id="next" name="next" required maxlength="4000" placeholder="例如：检查失败的测试" value="{esc(fields['next'])}">
 <label for="done">已完成 <span class="small">每行一项</span></label><textarea id="done" name="done" maxlength="8000" placeholder="记录已完成的工作">{esc(fields['done'])}</textarea>
 <label for="blocker">阻碍 <span class="small">每行一项</span></label><textarea id="blocker" name="blocker" maxlength="8000" placeholder="记录未解决的问题">{esc(fields['blocker'])}</textarea>

@@ -107,36 +107,37 @@ def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
 
 
 @contextmanager
-def _locked_checkpoint(root: Path):
+def _locked_checkpoint(root: Path, *, read_only: bool = False):
     """Serialize Relay readers and writers, including open files that block replace on Windows."""
     folder = root / DIR
     if folder.is_symlink():
         raise RelayError("交接目录不能是符号链接。")
-    folder.mkdir(exist_ok=True)
+    if not read_only:
+        folder.mkdir(exist_ok=True)
     # Keep the lock file in place: replacing the checkpoint changes its file identity.
     lock = folder / "checkpoint.lock"
     if lock.is_symlink():
         raise RelayError("交接锁不能是符号链接。")
-    with _checkpoint_mutex, lock.open("a+b") as handle:
+    if read_only and not lock.exists():
+        # Older checkpoints have no lock. Read one atomic file version without
+        # creating anything in a potentially read-only repository.
+        yield _read_checkpoint(root)
+        return
+    with _checkpoint_mutex, lock.open("rb" if read_only else "a+b") as handle:
         if os.name == "nt":
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
         else:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            fcntl.flock(handle, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
         # Closing the handle releases the OS lock even on an exception.
         yield _read_checkpoint(root)
 
 
 def load_versioned(root: Path, required: bool = True) -> tuple[dict | None, str]:
-    # Opening an empty repository in the browser should not create Relay files.
-    if path_for(root).exists():
-        with _locked_checkpoint(root) as checkpoint:
-            data, revision = checkpoint
-    else:
-        data, revision = None, "missing"
-    if required and data is None:
-        raise RelayError("没有交接记录，请先运行 relay save。")
-    return data, revision
+    with _locked_checkpoint(root, read_only=True) as (data, revision):
+        if required and data is None:
+            raise RelayError("没有交接记录，请先运行 relay save。")
+        return data, revision
 
 
 def load(root: Path, required: bool = True) -> dict | None:
