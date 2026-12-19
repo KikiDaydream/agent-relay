@@ -4,7 +4,7 @@ Agent Relay 是一个本地优先的命令行工具，帮助编码 Agent 在工�
 
 ## 使用
 
-需要 Python 3.10+ 和 Git。下载本项目后可安装：
+需要 Python 3.10+ 和支持下述[暂存区快照功能](#暂存区快照与兼容性)的 Git。下载本项目后可安装：
 
 ```bash
 python -m pip install .
@@ -36,6 +36,14 @@ relay ui
 
 记录保存在目标仓库的 `.agent-relay/checkpoint.json`。这里包含任务文字、文件路径和命令参数；请按需将 `.agent-relay/` 加入目标仓库的 `.gitignore` 或本地 Git 排除配置。工具不会自动修改这些文件。
 
+### 暂存区快照与兼容性
+
+即使文件内容都是零字节，`git add -N`（意向添加）和 `git add`（正式暂存）也会产生不同的快照。仅刷新索引中的时间戳不会使记录过期。旧版交接只记录了 stage 摘要，无法区分这两种状态。若旧摘要仍匹配，命令行和网页会提示“旧格式无法确认”。重新保存可建立新的比较基准，历史命令和退出码会保留。要取得对应当前快照的结果，请用 `relay record` 重新执行验证命令。
+
+每次快照通过 `git rev-parse --git-path index` 定位索引，在系统临时目录复制一份，供内部 `GIT_INDEX_FILE` 使用。文件清单、`ls-files --stage -z` 和空树比较读取同一份索引。需要临时空间容纳索引副本。分支、提交和工作树文件仍分别读取，整个仓库没有加锁。
+
+Git 还需支持 `hash-object -t tree` 和 `git --no-replace-objects diff-index --cached --ita-invisible-in-index`。只有内部空树比较禁用对象替换，用户命令沿用原环境。`--ita-invisible-in-index` 是 Git 的[实验性选项](https://git-scm.com/docs/git-diff-index)。如果 Git 拒绝选项，错误会列出失败的命令和参数，CLI 返回 2，交接不会被覆盖。若 `record` 在命令前取快照失败，命令不会启动。若在命令后失败，命令已经执行，但不会追加记录。
+
 ## 当前边界
 
 - 只比较 Git 已跟踪文件和未忽略的未跟踪文件的内容、文件类型、分支、提交及暂存区；忽略文件不纳入比较。大文件需要完整读取，可能耗时。
@@ -45,8 +53,12 @@ relay ui
 
 ## 测试
 
+使用 Python 标准库、真实临时 Git 仓库及本机回环 HTTP 端口。测试还会使用 `git replace`、分离索引和 `git diff --cached --quiet` 默认隐藏意向条目的行为。显式指定 `--ita-visible-in-index` 时，意向条目的检查结果可以从 0 变为 1。
+
+实测环境为 Windows Python 3.13.14 / Git 2.54.0.windows.1 和 WSL Ubuntu Python 3.12.3 / Git 2.43.0。根据 Git 源码，[2.11 已解析该实验性选项](https://github.com/git/git/blob/v2.11.0/diff.c#L3766-L3769)，[2.19 才默认在 `git diff --cached` 中隐藏意向条目](https://github.com/git/git/blob/v2.19.0/builtin/diff.c#L333-L337)。未运行这些旧版二进制，不能据此保证最低兼容版本。
+
 ```bash
-python -m unittest discover -s tests -v
+python -B -m unittest discover -s tests -v
 ```
 
 ## 许可证

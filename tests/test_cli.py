@@ -1,4 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -6,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from relay import cli
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -28,11 +33,11 @@ class RelayIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def git(self, *args, check=True):
-        return subprocess.run(["git", "-C", str(self.root), *args], check=check, capture_output=True)
+    def git(self, *args, check=True, input=None):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=check, input=input, capture_output=True)
 
     def relay(self, *args):
-        return subprocess.run([sys.executable, "-m", "relay", *args], cwd=self.root, env=self.env,
+        return subprocess.run([sys.executable, "-B", "-m", "relay", *args], cwd=self.root, env=self.env,
                               capture_output=True, text=True, encoding="utf-8")
 
     def save(self):
@@ -100,6 +105,20 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertIn("退出码 0；可能过期", updated)
         self.assertIn("退出码 1；对应当前快照", updated)
 
+    def test_return_to_intent_and_stage_during_record(self):
+        (self.root / "empty").touch()
+        self.git("add", "--", "empty")
+        self.save()
+        self.git("reset", "-q", "--", "empty")
+        self.git("add", "-N", "--", "empty")
+        self.assertIn("暂存区已变化", self.relay("resume").stdout)
+        result = self.relay("record", "--", "git", "add", "--", "empty")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.relay("resume").stdout
+        self.assertIn("未发现变化", output)
+        self.assertIn("退出码 0；可能过期", output)
+        self.assertNotIn("对应当前快照", output)
+
     def test_index_refresh_preserves_evidence_but_staging_changed_content_does_not(self):
         app = self.root / "app.py"
         app.write_bytes(b"value = 2\n")
@@ -119,6 +138,103 @@ class RelayIntegrationTests(unittest.TestCase):
         refreshed = self.relay("resume").stdout
         self.assertIn("未发现变化", refreshed)
         self.assertIn("退出码 0；对应当前快照", refreshed)
+
+    def test_staging_between_index_queries_cannot_recreate_intent(self):
+        (self.root / "empty").touch()
+        self.git("add", "-N", "--", "empty")
+        self.save()
+        check = ("diff", "--cached", "--quiet", "--", "empty")
+        self.assertEqual(self.relay("record", "--", "git", *check).returncode, 0)
+        path = cli.path_for(self.root)
+        original = path.read_bytes()
+        intent = json.loads(original)["snapshot"]["index"]
+        git = cli.git
+
+        for split in (False, True):
+            with self.subTest(split=split):
+                self.git("reset", "-q", "--", "empty")
+                if split:
+                    self.git("update-index", "--split-index")
+                before = cli.snapshot(self.root)["index"]
+                self.assertNotEqual(before, intent)
+                events = []
+
+                def interleave(root, *args, **kwargs):
+                    result = git(root, *args, **kwargs)
+                    if "diff-index" in args:
+                        self.git("add", "--", "empty")
+                        events.append("add")
+                    elif split and "--stage" in args:
+                        # Restore the original state before any possible recheck.
+                        self.git("reset", "-q", "--", "empty")
+                        events.append("reset")
+                    return result
+
+                output = io.StringIO()
+                with patch.object(cli, "git", interleave), redirect_stdout(output):
+                    self.assertEqual(cli.resume(self.root), 0)
+                self.assertEqual(events, ["add", "reset"] if split else ["add"])
+                self.assertIn("暂存区已变化", output.getvalue())
+                self.assertIn("退出码 0；可能过期", output.getvalue())
+                self.assertNotIn("对应当前快照", output.getvalue())
+                after = cli.snapshot(self.root)["index"]
+                self.assertNotEqual(after, intent)
+                self.assertEqual(before == after, split)
+                self.assertEqual(self.git(*check, check=False).returncode, 0 if split else 1)
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_stage_mode_object_gitlink_and_raw_paths_are_distinct(self):
+        name = "-中文 空格" if os.name == "nt" else "-中文 空格\t换\n行"
+        (self.root / name).touch()
+        self.git("add", "-N", "--", name)
+        indexes = [cli.snapshot(self.root)["index"]]
+        self.git("add", "--", name)
+        indexes.append(cli.snapshot(self.root)["index"])
+        self.git("update-index", "--chmod=+x", "--", name)
+        indexes.append(cli.snapshot(self.root)["index"])
+        blob = self.git("rev-parse", "HEAD:app.py").stdout.strip()
+        self.git("update-index", "--cacheinfo", "100755", blob.decode(), name)
+        indexes.append(cli.snapshot(self.root)["index"])
+        for stage in (1, 2, 3):
+            self.git("update-index", "--force-remove", "--", name)
+            entry = b"100644 " + blob + b" %d\t" % stage + os.fsencode(name) + b"\0"
+            self.git("update-index", "-z", "--index-info", input=entry)
+            indexes.append(cli.snapshot(self.root)["index"])
+        head = self.git("rev-parse", "HEAD").stdout.strip().decode()
+        self.git("update-index", "--add", "--cacheinfo", "160000", head, "module")
+        indexes.append(cli.snapshot(self.root)["index"])
+        self.assertEqual(len(indexes), len(set(indexes)))
+
+    def test_snapshot_errors_preserve_checkpoint_and_do_not_run_unverified_commands(self):
+        self.save()
+        path = cli.path_for(self.root)
+        original = path.read_bytes()
+        marker = self.root / "ran"
+        command = ["record", "--", sys.executable, "-B", "-c", "open('ran', 'w').close()"]
+        run = subprocess.run
+        for argv, fail_at in [(["save"], 1), (["resume"], 1), (command, 1), (command, 2)]:
+            with self.subTest(action=argv[0], fail_at=fail_at):
+                calls = 0
+                copies = []
+
+                def unsupported(args, **kwargs):
+                    nonlocal calls
+                    if "diff-index" in args:
+                        calls += 1
+                        copies.append(Path(kwargs["env"]["GIT_INDEX_FILE"]))
+                        if calls == fail_at:
+                            args = ["--unsupported-option" if a == "--ita-invisible-in-index" else a for a in args]
+                    return run(args, **kwargs)
+
+                error = io.StringIO()
+                with patch.object(cli, "repo_root", return_value=self.root), patch.object(subprocess, "run", unsupported):
+                    with redirect_stderr(error):
+                        self.assertEqual(cli.main(argv), 2)
+                self.assertIn("diff-index --cached --ita-invisible-in-index", error.getvalue())
+                self.assertEqual(calls, fail_at)
+                self.assertTrue(all(not p.parent.exists() for p in copies))
+                self.assertEqual(marker.exists(), fail_at == 2)
+                self.assertEqual(path.read_bytes(), original)
 
     def test_legacy_empty_file_evidence_is_readable_but_ambiguous(self):
         (self.root / "empty.txt").touch()
