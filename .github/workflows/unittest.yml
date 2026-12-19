@@ -32,14 +32,6 @@ jobs:
           python --version
           git --version
 
-      - name: Temporarily check discovery with an empty tests directory
-        run: >-
-          python -B -c "from pathlib import Path;
-          tests = Path('tests');
-          tests.rename('suite_outside_discovery');
-          tests.mkdir();
-          print('Empty tests directory contents:', list(tests.iterdir()))"
-
       - name: Run unit tests
         env:
           PYTHONIOENCODING: utf-8
