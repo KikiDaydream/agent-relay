@@ -10,9 +10,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from relay import cli
-
 PROJECT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(PROJECT))
+
+from relay import cli
 
 
 class RelayIntegrationTests(unittest.TestCase):
