@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 
+from relay.ui import render
+
 PROJECT = Path(__file__).resolve().parents[1]
 
 
@@ -105,22 +107,36 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual(data["git"]["changed_files"], ["新文件.txt"])
         self.assertFalse(data["records"][0]["current"])
 
-    def test_resume_json_missing_change_flag_is_not_current(self):
+    def test_matching_record_requires_explicit_false_in_all_views(self):
         self.save()
         self.assertEqual(self.relay("record", "--", sys.executable, "-c", "pass").returncode, 0)
         path = self.root / ".agent-relay" / "checkpoint.json"
         data = json.loads(path.read_text(encoding="utf-8"))
-        for flag in (None, "missing"):
-            if flag is None:
-                data["records"][0]["changed_during_run"] = None
-            else:
-                data["records"][0].pop("changed_during_run", None)
-            path.write_text(json.dumps(data), encoding="utf-8")
-            result = self.relay("resume", "--json")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            record = json.loads(result.stdout)["records"][0]
-            self.assertFalse(record["current"])
-            self.assertIsNone(record["changed_during_run"])
+        saved = data["records"][0]
+        for flag, current in ((False, True), (True, False), (None, False), ("missing", False)):
+            with self.subTest(flag=flag):
+                if flag == "missing":
+                    saved.pop("changed_during_run")
+                else:
+                    saved["changed_during_run"] = flag
+                checkpoint = json.dumps(data)
+                path.write_text(checkpoint, encoding="utf-8")
+
+                result = self.relay("resume", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                record = json.loads(result.stdout)["records"][0]
+                self.assertIs(record["current"], current)
+                self.assertIs(record["changed_during_run"], saved.get("changed_during_run"))
+                self.assertEqual(record["exit_code"], 0)
+
+                text = self.relay("resume")
+                self.assertEqual(text.returncode, 0, text.stderr)
+                for view, output in (("text", text.stdout), ("web", render(self.root, "test"))):
+                    with self.subTest(view=view):
+                        self.assertIn("退出码 0", output)
+                        self.assertEqual("对应当前快照" in output, current)
+                        self.assertEqual("可能过期" in output, not current)
+                self.assertEqual(path.read_text(encoding="utf-8"), checkpoint)
 
     def test_resume_json_rejects_invalid_exit_code_and_reports_mutation(self):
         self.save()

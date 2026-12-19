@@ -223,7 +223,7 @@ def resume(root: Path, as_json: bool = False) -> int:
         print(f"- 文件变化：{name}")
     print("\n命令记录（未重新执行）：")
     for rec in data["records"]:
-        fresh = rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run")
+        fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         state = "通过" if rec.get("exit_code") == 0 else "失败"
         freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
         print(f"- {shlex.join(rec['command'])}: {state}（退出码 {rec['exit_code']}；{freshness}；{rec['recorded_at']}）")

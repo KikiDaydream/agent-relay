@@ -49,7 +49,7 @@ def render(root: Path, token: str, message: str = "") -> str:
     history = []
     for rec in reversed(old_records):
         code = rec.get("exit_code")
-        fresh = rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run")
+        fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         badge = '<span class="pill ok">退出码 0</span>' if code == 0 else f'<span class="pill bad">退出码 {esc(code)}</span>'
         freshness = '对应当前快照' if fresh else '可能过期或执行期间文件变化'
         history.append(f'<div class="row"><div class="card-head">{badge}<span class="small">{esc(freshness)}</span></div><div class="mono">{esc(shlex.join(rec.get("command", [])))}</div><div class="small">{esc(rec.get("recorded_at", ""))}</div></div>')
