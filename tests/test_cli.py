@@ -6,8 +6,6 @@ import sys
 import tempfile
 import unittest
 
-from relay.ui import render
-
 PROJECT = Path(__file__).resolve().parents[1]
 
 
@@ -108,6 +106,8 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertFalse(data["records"][0]["current"])
 
     def test_matching_record_requires_explicit_false_in_all_views(self):
+        from relay.ui import render
+
         self.save()
         self.assertEqual(self.relay("record", "--", sys.executable, "-c", "pass").returncode, 0)
         path = self.root / ".agent-relay" / "checkpoint.json"
@@ -160,4 +160,5 @@ class RelayIntegrationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(PROJECT))
     unittest.main()
