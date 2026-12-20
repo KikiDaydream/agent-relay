@@ -5,8 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,9 +21,8 @@ class RelayError(Exception):
     pass
 
 
-def git(root: Path, *args: str, check: bool = True, index_file: Path | None = None) -> bytes:
-    env = None if index_file is None else dict(os.environ, GIT_INDEX_FILE=str(index_file))
-    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, env=env)
+def git(root: Path, *args: str, check: bool = True) -> bytes:
+    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
     if check and p.returncode:
         detail = p.stderr.decode("utf-8", "replace").strip()
         raise RelayError(f"git {' '.join(args)} 失败：{detail}")
@@ -41,84 +40,44 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def index_temp_directory(root: Path) -> tempfile.TemporaryDirectory:
-    # A concurrent git add -A must never see the copy, even through a symlink
-    # or junction. Use the resolved parent both for checking and for creation.
-    def visible_in_worktree(directory: Path) -> bool:
-        if directory.is_relative_to(worktree / ".git"):
-            return False
-        # WSL can preserve different spellings of the same directory on a
-        # case-insensitive volume. Compare directory identities, not strings.
-        return any(p.samefile(worktree) for p in (directory, *directory.parents))
-
-    try:
-        worktree = root.resolve(strict=True)
-        parent = Path(tempfile.gettempdir()).resolve(strict=True)
-        if visible_in_worktree(parent):
-            # In a linked worktree .git is a file. An alternate index can
-            # live anywhere, so its parent is not a safe fallback either.
-            raw = git(root, "rev-parse", "--absolute-git-dir").removesuffix(b"\n")
-            admin = Path(os.fsdecode(raw))
-            if not admin.is_absolute():
-                raise RelayError("无法定位 Git 管理目录，需要 Git 支持 rev-parse --absolute-git-dir。")
-            parent = admin.resolve(strict=True)
-            if visible_in_worktree(parent):
-                raise RelayError("无法安全存放索引副本，临时目录和 Git 管理目录均位于工作树可见区域。")
-        return tempfile.TemporaryDirectory(prefix="relay-index-", dir=parent)
-    except (OSError, RuntimeError) as exc:
-        raise RelayError(f"无法安全创建索引副本的临时目录：{exc}") from exc
+# Git's CE_INTENT_TO_ADD bit is the only debug field used in the digest.
+# The debug format is not a stable interface. Match each entire record at
+# the current offset, so unexpected or truncated output fails closed.
+INTENT_TO_ADD = 1 << 29
+INDEX_RECORD = re.compile(
+    rb"\? (?P<other>[^\0]+)\0"
+    rb"|[HSM] (?P<entry>[0-7]{6} (?:[0-9a-f]{40}|[0-9a-f]{64}) [0-3]\t(?P<name>[^\0]+))\0"
+    rb"  ctime: \d+:\d+\n  mtime: \d+:\d+\n"
+    rb"  dev: \d+\tino: \d+\n  uid: \d+\tgid: \d+\n"
+    rb"  size: \d+\tflags: (?P<flags>[0-9a-fA-F]{1,8})\n"
+)
 
 
 def read_index(root: Path) -> tuple[list[str], str, str]:
-    # Git replaces the index atomically. Read one generation, even if another
-    # process alternates between two states during the Git queries below.
-    path = git(root, "rev-parse", "--git-path", "index").removesuffix(b"\n")
-    # Older rev-parse versions can echo an unknown flag as a revision.
-    if not path or path.startswith(b"--git-path\n"):
-        raise RelayError("无法定位暂存区，需要 Git 支持 rev-parse --git-path index。")
-    source = root / os.fsdecode(path)
-    with index_temp_directory(root) as folder:
-        index_file = Path(folder) / "index"
-        try:
-            stream = source.open("rb")
-        except FileNotFoundError:
-            # Git also treats a missing index as empty. Leave the copy absent.
-            pass
-        else:
-            with stream, index_file.open("wb") as target:
-                shutil.copyfileobj(stream, target)
-
-        raw = git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", index_file=index_file)
-        # --stage alone cannot distinguish add -N from a staged empty blob.
-        # Ask Git for the empty tree in this repository's object format, and
-        # prevent refs/replace from turning that baseline into a nonempty tree.
-        empty_tree = git(root, "hash-object", "-t", "tree", os.devnull).decode("ascii").strip()
-        staged = git(root, "--no-replace-objects", "diff-index", "--cached", "--ita-invisible-in-index",
-                     "--no-renames", "--ignore-submodules=none", "--name-only", "-z", empty_tree, "--",
-                     index_file=index_file)
-        entries = git(root, "ls-files", "--stage", "-z", index_file=index_file)
-
-    names = {os.fsdecode(p) for p in raw.split(b"\0") if p}
-    files = sorted(n for n in names if n != DIR and not n.startswith(DIR + "/"))
-    index, legacy_index = index_digests(entries, staged)
-    return files, index, legacy_index
-
-
-def index_digests(entries: bytes, staged: bytes) -> tuple[str, str]:
-    staged_paths = set(staged.split(b"\0"))
+    # One Git process supplies names, all stages and intent from the same
+    # index. No copy or temporary-directory probe can leak into git add -A.
+    raw = git(root, "ls-files", "--cached", "--others", "--exclude-standard", "--stage", "-t", "-z", "--debug")
+    names = set()
     digest = hashlib.sha256(b"index-v2\0")
     legacy = []
     excluded = os.fsencode(DIR)
-    for entry in entries.split(b"\0"):
-        if not entry:
-            continue
-        _, name = entry.split(b"\t", 1)
+    offset = 0
+    while offset < len(raw):
+        record = INDEX_RECORD.match(raw, offset)
+        if not record:
+            raise RelayError("无法识别 git ls-files --stage -t -z --debug 的输出格式，无法确认暂存区状态。")
+        offset = record.end()
+        name = record["other"] or record["name"]
         if name == excluded or name.startswith(excluded + b"/"):
             continue
+        names.add(os.fsdecode(name))
+        if record["other"] is not None:
+            continue
+        entry = record["entry"]
         legacy.append(entry)
-        digest.update(b"+" if name in staged_paths else b"-")
+        digest.update(b"-" if int(record["flags"], 16) & INTENT_TO_ADD else b"+")
         digest.update(entry + b"\0")
-    return digest.hexdigest(), sha(b"\0".join(legacy))
+    return sorted(names), digest.hexdigest(), sha(b"\0".join(legacy))
 
 
 def snapshot(root: Path) -> dict:

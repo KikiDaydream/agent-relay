@@ -1,9 +1,10 @@
 import argparse
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import hashlib
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -223,25 +224,46 @@ class BrowserUITests(unittest.TestCase):
             self.assertNotIn("暂存区已变化", view)
             self.assertNotIn("对应当前快照", view)
 
+    def test_worktree_alias_and_its_real_target_stay_stable_in_browser(self):
+        with tempfile.TemporaryDirectory() as outside, ExitStack() as cleanup:
+            alias = self.root / "local-temp"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(outside, str(alias))
+                cleanup.callback(alias.rmdir)
+            else:
+                alias.symlink_to(outside, target_is_directory=True)
+                cleanup.callback(alias.unlink)
+            for folder in (str(alias), outside):
+                with self.subTest(folder=folder), patch.object(tempfile, "tempdir", folder):
+                    save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
+                    command = ["git", "diff", "--cached", "--quiet", "--", "empty"]
+                    self.assertEqual(record(self.root, argparse.Namespace(command=command)), 0)
+                    text, page = self.views()
+                    self.assertIn("未发现变化", text)
+                    self.assertIn("快照一致", page)
+                    self.assertIn("对应当前快照", page)
+                    self.assertNotIn("可能过期", page)
+                    self.assertEqual(self.views(), (text, page))
+
     def test_snapshot_error_in_browser_preserves_handoff(self):
         save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
         path = path_for(self.root)
         before = path.read_bytes()
         git = cli.git
 
-        def broken_hash(root, *args, **kwargs):
-            if args[0] == "hash-object":
-                args = ("hash-object", "--unsupported-option")
-            return git(root, *args, **kwargs)
+        def broken_index(root, *args, **kwargs):
+            raw = git(root, *args, **kwargs)
+            return raw.replace(b"flags:", b"unknown:") if "--debug" in args else raw
 
         body = urlencode({"token": self.server.token, "goal": "新任务", "next": "继续"})
-        with patch.object(cli, "git", broken_hash):
+        with patch.object(cli, "git", broken_index):
             status, page = self.request("GET", "/")
             self.assertEqual(status, 500)
-            self.assertIn("hash-object", page)
+            self.assertIn("--debug", page)
             status, page = self.request("POST", "/save", body, {"Content-Type": "application/x-www-form-urlencoded"})
             self.assertEqual(status, 400)
-            self.assertIn("hash-object", page)
+            self.assertIn("--debug", page)
         self.assertEqual(path.read_bytes(), before)
 
 

@@ -40,11 +40,11 @@ relay ui
 
 即使文件内容都是零字节，`git add -N`（意向添加）和 `git add`（正式暂存）也会产生不同的快照。仅刷新索引中的时间戳不会使记录过期。旧版交接只记录了 stage 摘要，无法区分这两种状态。若旧摘要仍匹配，命令行和网页会提示“旧格式无法确认”。重新保存可建立新的比较基准，历史命令和退出码会保留。要取得对应当前快照的结果，请用 `relay record` 重新执行验证命令。
 
-每次快照通过 `git rev-parse --git-path index` 定位索引。文件清单、`ls-files --stage -z` 和空树比较通过内部 `GIT_INDEX_FILE` 读取同一份临时副本。分支、提交和工作树文件仍分别读取，整个仓库没有加锁。
+每次快照通过一次 `git ls-files --cached --others --exclude-standard --stage -t -z --debug` 读取文件清单、各个 stage 和意向添加标志。Git 自行处理关联工作树、分离索引和调用者设置的 `GIT_INDEX_FILE`。读取索引时，Relay 不探测系统临时目录，也不写入索引副本。分支、提交和工作树文件仍分别读取，整个仓库没有加锁。
 
-副本需要可写的临时空间。Relay 会先解析系统临时目录的真实位置，包括符号链接和 Windows 目录联接。若该目录位于工作树中 Git 可枚举的位置，Relay 会用 `git rev-parse --absolute-git-dir` 定位本工作树的管理目录，在其中创建私有目录，避免并发的 `git add -A` 暂存副本。若无法安全创建，快照会报错。管理目录只读时，请将 `TMPDIR`、`TEMP` 或 `TMP` 设为工作树外可写的目录。
+需要 Git 支持上述选项。[Git 手册](https://git-scm.com/docs/git-ls-files) 说明 `--debug` 输出供人工检查，格式可能改变。Relay 按 NUL 分隔路径，检查每个索引条目的调试字段，仅使用十六进制 `flags` 中的 [`CE_INTENT_TO_ADD` 位](https://github.com/git/git/blob/v2.54.0/read-cache-ll.h#L64)（`0x20000000`）补充 stage 摘要。时间戳、文件大小及其他标志不会写入指纹。
 
-Git 还需支持 `hash-object -t tree` 和 `git --no-replace-objects diff-index --cached --ita-invisible-in-index`。只有内部空树比较禁用对象替换，用户命令沿用原环境。`--ita-invisible-in-index` 是 Git 的[实验性选项](https://git-scm.com/docs/git-diff-index)。如果 Git 拒绝选项，错误会列出失败的命令和参数，CLI 返回 2，交接不会被覆盖。若 `record` 在命令前取快照失败，命令不会启动。若在命令后失败，命令已经执行，但不会追加记录。
+若 Git 拒绝选项或输出格式无法识别，CLI 会报错并返回 2，保留原交接。若 `record` 在命令前取快照失败，命令不会启动。若在命令后失败，命令已经执行，但不会追加记录。
 
 ## 当前边界
 
@@ -55,9 +55,9 @@ Git 还需支持 `hash-object -t tree` 和 `git --no-replace-objects diff-index 
 
 ## 测试
 
-使用 Python 标准库、真实临时 Git 仓库及本机回环 HTTP 端口。测试还会使用 `git replace`、分离索引和 `git diff --cached --quiet` 默认隐藏意向条目的行为。显式指定 `--ita-visible-in-index` 时，意向条目的检查结果可以从 0 变为 1。
+测试使用 Python 标准库、真实临时 Git 仓库及本机回环 HTTP 端口。还需要 `git worktree`、`git replace`、分离索引，以及能创建目录联接（Windows）或符号链接的文件系统。测试依赖 `git diff --cached --quiet` 默认隐藏意向条目的行为。显式指定 `--ita-visible-in-index` 时，意向条目的检查结果可以从 0 变为 1。
 
-实测环境为 Windows Python 3.13.14 / Git 2.54.0.windows.1 和 WSL Ubuntu Python 3.12.3 / Git 2.43.0。根据 Git 源码，[2.11 已解析该实验性选项](https://github.com/git/git/blob/v2.11.0/diff.c#L3766-L3769)，[2.19 才默认在 `git diff --cached` 中隐藏意向条目](https://github.com/git/git/blob/v2.19.0/builtin/diff.c#L333-L337)。未运行这些旧版二进制，不能据此保证最低兼容版本。
+实测环境为 Windows Python 3.13.14 / Git 2.54.0.windows.1 和 WSL Ubuntu Python 3.12.3 / Git 2.43.0。根据 [Git 2.19 源码](https://github.com/git/git/blob/v2.19.0/builtin/diff.c#L333-L337)，该版已默认在 `git diff --cached` 中隐藏意向条目。未运行旧版二进制，不能据此保证最低兼容版本。
 
 ```bash
 python -B -m unittest discover -s tests -v

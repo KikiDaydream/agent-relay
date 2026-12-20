@@ -141,7 +141,7 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertIn("未发现变化", refreshed)
         self.assertIn("退出码 0；对应当前快照", refreshed)
 
-    def test_staging_between_index_queries_cannot_recreate_intent(self):
+    def test_staging_between_index_read_and_comparison_cannot_recreate_intent(self):
         (self.root / "empty").touch()
         self.git("add", "-N", "--", "empty")
         self.save()
@@ -159,23 +159,21 @@ class RelayIntegrationTests(unittest.TestCase):
                     self.git("update-index", "--split-index")
                 before = cli.snapshot(self.root)["index"]
                 self.assertNotEqual(before, intent)
-                events = []
+                reads = []
 
                 def interleave(root, *args, **kwargs):
                     result = git(root, *args, **kwargs)
-                    if "diff-index" in args:
+                    if "ls-files" in args:
+                        reads.append(args)
                         self.git("add", "--", "empty")
-                        events.append("add")
-                    elif split and "--stage" in args:
-                        # Restore the original state before any possible recheck.
-                        self.git("reset", "-q", "--", "empty")
-                        events.append("reset")
+                        if split:
+                            self.git("reset", "-q", "--", "empty")
                     return result
 
                 output = io.StringIO()
                 with patch.object(cli, "git", interleave), redirect_stdout(output):
                     self.assertEqual(cli.resume(self.root), 0)
-                self.assertEqual(events, ["add", "reset"] if split else ["add"])
+                self.assertEqual(len(reads), 1)
                 self.assertIn("暂存区已变化", output.getvalue())
                 self.assertIn("退出码 0；可能过期", output.getvalue())
                 self.assertNotIn("对应当前快照", output.getvalue())
@@ -185,76 +183,108 @@ class RelayIntegrationTests(unittest.TestCase):
                 self.assertEqual(self.git(*check, check=False).returncode, 0 if split else 1)
                 self.assertEqual(path.read_bytes(), original)
 
-    def test_index_copy_is_invisible_to_overlapping_snapshot_and_git_add(self):
-        scratch = self.root / "local-temp"
-        scratch.mkdir()
-        clean = cli.snapshot(self.root)
-        original = (self.root / ".git" / "index").read_bytes()
-        git = cli.git
-        copies = []
-
-        def overlap(root, *args, **kwargs):
-            if "--others" in args:
-                copy = kwargs["index_file"]
-                copies.append(copy)
-                self.assertEqual(copy.read_bytes(), original)
-                if len(copies) == 1:
-                    # Pause the first snapshot after copying. Both the second
-                    # reader and an independent Git writer run before cleanup.
-                    self.assertEqual(cli.snapshot(root), clean)
-                    self.assertTrue(copy.exists())
-                    self.assertEqual(self.git("ls-files", "--others", "-z").stdout, b"")
-                    self.git("add", "-A")
-                    self.assertEqual(self.git("diff", "--cached", "--name-only", "-z").stdout, b"")
-            return git(root, *args, **kwargs)
-
-        with patch.object(tempfile, "tempdir", str(scratch)), patch.object(cli, "git", overlap):
-            self.assertEqual(cli.snapshot(self.root), clean)
-        self.assertEqual(len(copies), 2)
-        self.assertTrue(all(not p.parent.exists() for p in copies))
-        self.assertEqual(self.git("status", "--porcelain").stdout, b"")
+    def check_isolated_save(self, reader, writer, scratch):
+        # A fresh interpreter must not probe the default temp directory. On
+        # older Relay versions the first pause catches CPython deleting 'blat'.
+        child = """
+import sys, tempfile
+assert tempfile.tempdir is None
+def pause(event, args):
+    if event == 'os.remove' or (event == 'subprocess.Popen' and '--others' in args[1]):
+        print(event, flush=True)
+        assert sys.stdin.readline().strip() == 'go'
+sys.addaudithook(pause)
+from relay.cli import main
+rc = main(['save', '--goal', 'demo', '--next', 'verify'])
+assert tempfile.tempdir is None
+sys.exit(rc)
+"""
+        env = dict(self.env, TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch))
+        clean = cli.snapshot(reader)
+        with subprocess.Popen([sys.executable, "-B", "-c", child], cwd=reader, env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                event = proc.stdout.readline().strip()
+                # Run real Git while the first snapshot is paused, before it
+                # has a chance to clean up any probe or index copy.
+                other = cli.snapshot(reader)
+                visible = cli.git(writer, "ls-files", "--others", "-z")
+                cli.git(writer, "add", "-A")
+                staged = cli.git(writer, "diff", "--cached", "--name-only", "-z")
+            finally:
+                _, error = proc.communicate(b"go\ngo\n", timeout=60)
+        self.assertEqual(staged, b"")
+        self.assertEqual(visible, b"")
+        self.assertEqual(event, b"subprocess.Popen", error)
+        self.assertEqual(proc.returncode, 0, error)
+        self.assertEqual(other, clean)
+        self.assertEqual(json.loads(cli.path_for(reader).read_bytes())["snapshot"], clean)
+        self.assertEqual(cli.git(writer, "diff", "--cached", "--name-only", "-z"), b"")
         self.assertFalse(list(scratch.iterdir()))
 
-        # A case-insensitive mount can preserve the caller's spelling on WSL.
-        alias = self.root.with_name(self.root.name.upper())
-        if alias.exists() and alias.samefile(self.root):
-            with patch.object(tempfile, "tempdir", str(alias / scratch.name)):
-                with cli.index_temp_directory(self.root) as folder:
-                    self.assertTrue(Path(folder).parent.samefile(self.root / ".git"))
-
-    def test_index_copy_resolves_external_temp_alias_before_record(self):
+    def test_index_copy_and_first_temp_probe_are_invisible_to_git_add(self):
         scratch = self.root / "local-temp"
         scratch.mkdir()
+        self.check_isolated_save(self.root, self.root, scratch)
+
+    def check_alias(self, outbound, use_target=False):
         with tempfile.TemporaryDirectory() as outside, ExitStack() as cleanup:
-            alias = Path(outside) / "redirected"
+            scratch = self.root / "local-temp"
+            alias, target = (scratch, Path(outside)) if outbound else (Path(outside) / "redirected", scratch)
+            target.mkdir(exist_ok=True)
             if os.name == "nt":
                 import _winapi
-                _winapi.CreateJunction(str(scratch), str(alias))
+                _winapi.CreateJunction(str(target), str(alias))
                 cleanup.callback(alias.rmdir)
             else:
-                alias.symlink_to(scratch, target_is_directory=True)
+                alias.symlink_to(target, target_is_directory=True)
                 cleanup.callback(alias.unlink)
-            self.assertEqual(alias.resolve(), scratch.resolve())
-            self.env.update(TMPDIR=str(alias), TMP=str(alias), TEMP=str(alias))
-            self.save()
+                if outbound:
+                    self.git("add", "--", alias.name)
+                    self.git("commit", "-qm", "track the symlink itself")
+            self.assertTrue(alias.samefile(target))
+            folder = target if use_target else alias
+            self.check_isolated_save(self.root, self.root, folder)
+            self.env.update(TMPDIR=str(folder), TMP=str(folder), TEMP=str(folder))
             before = self.relay("resume")
             self.assertEqual(before.returncode, 0, before.stderr)
             self.assertIn("未发现变化", before.stdout)
             self.assertEqual(self.relay("resume").stdout, before.stdout)
             result = self.relay("record", "--", "git", "diff", "--cached", "--quiet", "--", "empty")
             self.assertEqual(result.returncode, 0, result.stderr)
-            data = json.loads(cli.path_for(self.root).read_bytes())
-            self.assertEqual(list(data["snapshot"]["files"]), ["app.py"])
-            self.assertEqual(data["records"][0]["exit_code"], 0)
-            self.assertIs(data["records"][0]["changed_during_run"], False)
-            self.assertFalse(list(scratch.iterdir()))
+            record = json.loads(cli.path_for(self.root).read_bytes())["records"][0]
+            self.assertEqual(record["exit_code"], 0)
+            self.assertIs(record["changed_during_run"], False)
 
-    def test_index_copy_uses_linked_worktree_admin_with_alternate_split_index(self):
+    def test_index_copy_external_alias_to_worktree(self):
+        self.check_alias(outbound=False)
+
+    def test_index_copy_worktree_alias_to_external_directory(self):
+        self.check_alias(outbound=True)
+
+    def test_index_copy_external_target_of_worktree_alias(self):
+        self.check_alias(outbound=True, use_target=True)
+
+    def check_other_worktree(self, read_linked):
         with tempfile.TemporaryDirectory() as parent:
             linked = Path(parent) / "linked"
             self.git("worktree", "add", "-q", "--detach", str(linked), "HEAD")
             self.assertTrue((linked / ".git").is_file())
-            admin = Path(os.fsdecode(cli.git(linked, "rev-parse", "--absolute-git-dir").strip())).resolve()
+            reader, writer = (linked, self.root) if read_linked else (self.root, linked)
+            scratch = writer / "local-temp"
+            scratch.mkdir()
+            self.check_isolated_save(reader, writer, scratch)
+
+    def test_index_copy_from_linked_worktree_is_invisible_to_main(self):
+        self.check_other_worktree(read_linked=True)
+
+    def test_index_copy_from_main_is_invisible_to_linked_worktree(self):
+        self.check_other_worktree(read_linked=False)
+
+    def test_index_copy_not_needed_for_alternate_split_index(self):
+        with tempfile.TemporaryDirectory() as parent:
+            linked = Path(parent) / "linked"
+            self.git("worktree", "add", "-q", "--detach", str(linked), "HEAD")
             alternate = Path(parent) / "alternate index"
             with patch.dict(os.environ, GIT_INDEX_FILE=str(alternate)):
                 cli.git(linked, "read-tree", "HEAD")
@@ -262,44 +292,24 @@ class RelayIntegrationTests(unittest.TestCase):
                 (linked / "empty").touch()
                 cli.git(linked, "add", "-N", "--", "empty")
                 original = alternate.read_bytes()
-                with patch.object(tempfile, "tempdir", str(linked)):
-                    with cli.index_temp_directory(linked) as folder:
-                        self.assertEqual(Path(folder).parent, admin)
-                    intent = cli.snapshot(linked)
-                    self.assertEqual(alternate.read_bytes(), original)
-                    cli.git(linked, "add", "--", "empty")
-                    self.assertNotEqual(cli.snapshot(linked)["index"], intent["index"])
-            self.assertFalse(list(admin.glob("relay-index-*")))
+                intent = cli.snapshot(linked)
+                self.assertEqual(alternate.read_bytes(), original)
+                cli.git(linked, "add", "--", "empty")
+                self.assertNotEqual(cli.snapshot(linked)["index"], intent["index"])
 
-    def test_index_copy_prefers_external_temp_and_fails_safely_if_admin_is_read_only(self):
-        self.save()
-        path = cli.path_for(self.root)
-        original = path.read_bytes()
-        index = self.root / ".git" / "index"
-        contents = index.read_bytes()
-        with tempfile.TemporaryDirectory() as outside:
-            with patch.object(tempfile, "tempdir", outside), cli.index_temp_directory(self.root) as folder:
-                self.assertEqual(Path(folder).parent, Path(outside).resolve())
-        error = io.StringIO()
-        with patch.object(tempfile, "tempdir", str(self.root)), patch.object(cli, "repo_root", return_value=self.root):
-            with patch.object(tempfile, "TemporaryDirectory", side_effect=PermissionError("read-only")) as create:
-                with redirect_stderr(error):
-                    self.assertEqual(cli.main(["save", "--next", "新任务"]), 2)
-                create.assert_called_once_with(prefix="relay-index-", dir=index.parent.resolve())
-        self.assertIn("无法安全创建索引副本", error.getvalue())
-        self.assertEqual(index.read_bytes(), contents)
-        self.assertEqual(path.read_bytes(), original)
-
-    def test_index_copy_rejects_a_git_directory_visible_in_the_worktree(self):
+    def test_index_copy_not_needed_even_with_visible_or_read_only_admin(self):
         nested = self.root / "nested"
         nested.mkdir()
         admin = nested / "metadata"
         cli.git(nested, "init", "-q", "--separate-git-dir", str(admin))
         self.assertIn(b"metadata/HEAD", cli.git(nested, "ls-files", "--others", "-z").split(b"\0"))
-        with patch.object(tempfile, "tempdir", str(nested)), patch.object(tempfile, "TemporaryDirectory") as create:
-            with self.assertRaisesRegex(cli.RelayError, "无法安全存放索引副本"):
-                cli.read_index(nested)
-            create.assert_not_called()
+        original = (self.root / ".git" / "index").read_bytes()
+        clean = cli.snapshot(self.root)
+        with patch.object(tempfile, "gettempdir", side_effect=AssertionError("unexpected probe")), \
+             patch.object(tempfile, "TemporaryDirectory", side_effect=PermissionError("read-only")):
+            self.assertEqual(cli.snapshot(self.root), clean)
+            self.assertIn("metadata/HEAD", cli.read_index(nested)[0])
+        self.assertEqual((self.root / ".git" / "index").read_bytes(), original)
 
     def test_stage_mode_object_gitlink_and_raw_paths_are_distinct(self):
         name = "-中文 空格" if os.name == "nt" else "-中文 空格\t换\n行"
@@ -333,26 +343,60 @@ class RelayIntegrationTests(unittest.TestCase):
         for argv, fail_at in [(["save"], 1), (["resume"], 1), (command, 1), (command, 2)]:
             with self.subTest(action=argv[0], fail_at=fail_at):
                 calls = 0
-                copies = []
 
                 def unsupported(args, **kwargs):
                     nonlocal calls
-                    if "diff-index" in args:
+                    if "--debug" in args:
                         calls += 1
-                        copies.append(Path(kwargs["env"]["GIT_INDEX_FILE"]))
                         if calls == fail_at:
-                            args = ["--unsupported-option" if a == "--ita-invisible-in-index" else a for a in args]
+                            args = ["--unsupported-option" if a == "--debug" else a for a in args]
                     return run(args, **kwargs)
 
                 error = io.StringIO()
                 with patch.object(cli, "repo_root", return_value=self.root), patch.object(subprocess, "run", unsupported):
                     with redirect_stderr(error):
                         self.assertEqual(cli.main(argv), 2)
-                self.assertIn("diff-index --cached --ita-invisible-in-index", error.getvalue())
+                self.assertIn("ls-files", error.getvalue())
+                self.assertIn("--debug", error.getvalue())
                 self.assertEqual(calls, fail_at)
-                self.assertTrue(all(not p.parent.exists() for p in copies))
                 self.assertEqual(marker.exists(), fail_at == 2)
                 self.assertEqual(path.read_bytes(), original)
+
+    def test_index_debug_format_errors_never_save_partial_or_stage_only_results(self):
+        self.save()
+        path = cli.path_for(self.root)
+        original = path.read_bytes()
+        index = self.root / ".git" / "index"
+        contents = index.read_bytes()
+        raw = self.git("ls-files", "--stage", "-t", "-z", "--debug").stdout
+        for broken in (raw[:-1], raw.split(b"\0")[0] + b"\0", raw.replace(b"flags:", b"flags: ?"), raw + b"? extra"):
+            with self.subTest(broken=broken), patch.object(cli, "git", return_value=broken):
+                with patch.object(cli, "repo_root", return_value=self.root), redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(cli.main(["save", "--next", "新任务"]), 2)
+                self.assertIn("--debug", error.getvalue())
+                self.assertEqual(index.read_bytes(), contents)
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_index_matches_previous_digest_for_intent_conflicts_and_untracked_names(self):
+        (self.root / "empty").touch()
+        self.git("add", "-N", "--", "empty")
+        name = "H name" if os.name == "nt" else "H 100644 a 0\tfile\n  size: 0\tflags: 20000000\n"
+        (self.root / name).touch()
+        blob = self.git("rev-parse", "HEAD:app.py").stdout.strip()
+        entries = b"".join(b"100644 " + blob + b" %d\tconflict\0" % stage for stage in (1, 2, 3))
+        self.git("update-index", "-z", "--index-info", input=entries)
+        for intent in (True, False):
+            if not intent:
+                self.git("add", "--", "empty")
+            staged = self.git("ls-files", "--stage", "-z").stdout.split(b"\0")[:-1]
+            expected = hashlib.sha256(b"index-v2\0")
+            for entry in staged:
+                expected.update(b"-" if intent and entry.endswith(b"\tempty") else b"+")
+                expected.update(entry + b"\0")
+            files, index, legacy = cli.read_index(self.root)
+            self.assertEqual(files, sorted(["app.py", "empty", "conflict", name]))
+            self.assertEqual(index, expected.hexdigest())
+            self.assertEqual(legacy, hashlib.sha256(b"\0".join(staged)).hexdigest())
 
     def test_legacy_empty_file_evidence_is_readable_but_ambiguous(self):
         (self.root / "empty.txt").touch()
