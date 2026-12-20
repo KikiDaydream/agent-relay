@@ -1,5 +1,6 @@
 import http.client
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -85,6 +86,33 @@ class BrowserUITests(unittest.TestCase):
         (self.root / "app.py").write_text("print(3)\n", encoding="utf-8")
         _, page = self.request("GET", "/")
         self.assertIn("可能过期或执行期间文件变化", page)
+
+    def test_record_directories_are_escaped_and_read_only(self):
+        folder = self.root / "项目 A & B's"
+        folder.mkdir()
+        relay = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "run_relay.py")]
+        subprocess.run([*relay, "save", "--goal", "任务", "--next", "继续"], cwd=folder, check=True, capture_output=True)
+        for options in ([], ["--here"]):
+            subprocess.run([*relay, "record", *options, "--", sys.executable, "-B", "-c",
+                            "from pathlib import Path; Path('runs').open('a').write('x')"],
+                           cwd=folder, check=True, capture_output=True)
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(checkpoint.read_bytes())
+        legacy = data["records"][0].copy()
+        del legacy["cwd"]
+        data["records"].extend([legacy, dict(legacy, cwd='<b>"test"</b>\nnext')])
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+        before = checkpoint.read_bytes()
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200, page)
+        self.assertIn("执行目录：.（仓库根目录）", page)
+        self.assertIn("执行目录：项目 A &amp; B&#x27;s", page)
+        self.assertIn("执行目录：.（旧版固定在仓库根目录执行）", page)
+        self.assertIn(r"&lt;b&gt;&quot;test&quot;&lt;/b&gt;\nnext", page)
+        self.assertNotIn('<b>"test"</b>', page)
+        self.assertEqual(checkpoint.read_bytes(), before)
+        for directory in (self.root, folder):
+            self.assertEqual((directory / "runs").read_text(), "x")
 
 
 if __name__ == "__main__":

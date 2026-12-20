@@ -30,8 +30,8 @@ class RelayIntegrationTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
 
-    def relay(self, *args):
-        return subprocess.run([sys.executable, "-m", "relay", *args], cwd=self.root, env=self.env,
+    def relay(self, *args, cwd=None):
+        return subprocess.run([sys.executable, "-B", "-m", "relay", *args], cwd=cwd or self.root, env=self.env,
                               capture_output=True, text=True, encoding="utf-8")
 
     def save(self):
@@ -62,6 +62,100 @@ class RelayIntegrationTests(unittest.TestCase):
         output = self.relay("resume").stdout
         self.assertIn("文件变化：app.py", output)
         self.assertIn("执行期间文件变化", output)
+
+    def test_same_unittest_command_at_root_and_here(self):
+        pkg = self.root / "pkg"
+        pkg.mkdir()
+        for folder, case, passed in ((self.root, "ok", True), (pkg, "fail", False)):
+            (folder / f"test_{case}.py").write_text(
+                "import unittest\nclass Check(unittest.TestCase):\n"
+                f"    def test_{case}(self):\n        self.assertTrue({passed})\n", encoding="utf-8")
+        self.git("add", "test_ok.py", "pkg/test_fail.py")
+        self.git("commit", "-qm", "two test suites")
+        self.save()
+        command = [sys.executable, "-B", "-m", "unittest"]
+        for folder, options, directory, code in ((self.root, [], ".", 0), (pkg, ["--here"], "pkg", 1)):
+            direct = subprocess.run(command, cwd=folder, env=self.env, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(direct.returncode, code, direct.stderr)
+            self.assertIn("Ran 1 test", direct.stderr)
+            result = self.relay("record", *options, "--", *command, cwd=pkg)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertIn("Ran 1 test", result.stderr)
+            self.assertTrue(result.stderr.startswith(f"执行目录：{directory}"), result.stderr)
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        before = checkpoint.read_bytes()
+        records = json.loads(before)["records"]
+        self.assertEqual([(r["command"], r["cwd"], r["exit_code"]) for r in records],
+                         [(command, ".", 0), (command, "pkg", 1)])
+        self.assertFalse((pkg / ".agent-relay").exists())
+        result = self.relay("resume")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("退出码 0；对应当前快照；执行目录：.（仓库根目录）", result.stdout)
+        self.assertIn("退出码 1；对应当前快照；执行目录：pkg", result.stdout)
+        self.assertEqual(checkpoint.read_bytes(), before)
+
+    def test_here_preserves_arguments_and_checks_changes_outside_cwd(self):
+        folder = self.root / "项目 A" / "a & b's"
+        folder.mkdir(parents=True)
+        self.save()
+        command = [sys.executable, "-B", "-c",
+                   "import sys, json; from pathlib import Path; "
+                   "print(json.dumps([str(Path.cwd()), *sys.argv[1:]])); "
+                   "Path(sys.argv[1]).write_text('changed'); sys.exit(7)",
+                   str(self.root / "app.py"), "--here", "--", "中文 参数", "*"]
+        result = self.relay("record", "--here", "--", *command, cwd=folder)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        output = json.loads(result.stdout.splitlines()[0])
+        self.assertEqual(Path(output[0]), folder.resolve())
+        self.assertEqual(output[1:], command[4:])
+        data = json.loads((self.root / ".agent-relay" / "checkpoint.json").read_bytes())
+        record, = data["records"]
+        self.assertEqual(record["command"], command)
+        self.assertEqual(record["cwd"], "项目 A/a & b's")
+        self.assertEqual(record["exit_code"], 7)
+        self.assertTrue(record["changed_during_run"])
+        result = self.relay("resume")
+        self.assertIn("文件变化：app.py", result.stdout)
+        self.assertIn("执行目录：项目 A/a & b's", result.stdout)
+
+    def test_root_and_legacy_records_are_read_only_from_subdirectory(self):
+        pkg = self.root / "viewer"
+        pkg.mkdir()
+        self.save()
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        runs = checkpoint.parent / "runs"
+        command = [sys.executable, "-B", "-c",
+                   "import sys; from pathlib import Path; Path(sys.argv[1]).open('a').write('x')", str(runs), "--here"]
+        for folder, options in ((pkg, []), (self.root, ["--here"])):
+            result = self.relay("record", *options, "--", *command, cwd=folder)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(checkpoint.read_bytes())
+        self.assertEqual([rec["cwd"] for rec in data["records"]], [".", "."])
+        del data["records"][0]["cwd"]
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+        before = checkpoint.read_bytes()
+        result = self.relay("resume", cwd=pkg)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("执行目录：.（旧版固定在仓库根目录执行）", result.stdout)
+        self.assertIn("执行目录：.（仓库根目录）", result.stdout)
+        self.assertNotIn("执行目录：viewer", result.stdout)
+        self.assertEqual(checkpoint.read_bytes(), before)
+        self.assertEqual(runs.read_text(), "xx")
+
+    def test_here_rejects_path_argument_and_caller_outside_work_tree(self):
+        self.save()
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        before = checkpoint.read_bytes()
+        marker = self.root / "ran"
+        command = [sys.executable, "-B", "-c", "import sys; from pathlib import Path; Path(sys.argv[1]).touch()", str(marker)]
+        self.assertEqual(self.relay("record", "--here=..", "--", *command).returncode, 2)
+        self.env.update(GIT_DIR=str(self.root / ".git"), GIT_WORK_TREE=str(self.root))
+        with tempfile.TemporaryDirectory() as outside:
+            result = self.relay("record", "--here", "--", *command, cwd=outside)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("--here 只能在当前 Git 仓库内使用", result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(checkpoint.read_bytes(), before)
 
     def test_staged_change_detected_and_save_preserves_existing_records(self):
         self.save()

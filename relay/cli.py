@@ -126,7 +126,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--next", dest="next_action", help="下一步；首次保存必填")
     list_arg(s, "--done", "已完成的自述，可重复")
     list_arg(s, "--blocker", "阻碍，可重复")
-    r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell")
+    r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell", allow_abbrev=False)
+    r.add_argument("--here", action="store_true", help="在仓库内的当前目录执行，默认在仓库根目录执行")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
     sub.add_parser("resume", help="显示交接和 Git 状态变化")
     ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
@@ -150,24 +151,42 @@ def save(root: Path, args) -> int:
     return 0
 
 
+def display_cwd(cwd: str | None) -> str:
+    if cwd is None:
+        return ".（旧版固定在仓库根目录执行）"
+    if cwd == ".":
+        return ".（仓库根目录）"
+    # A directory name can contain line breaks or terminal control characters.
+    return cwd if isinstance(cwd, str) and cwd.isprintable() else repr(cwd)
+
+
 def record(root: Path, args) -> int:
     data = load(root)
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
         raise RelayError("请提供命令，例如 relay record -- python check.py。")
+    caller = Path.cwd().resolve()
+    cwd = caller if getattr(args, "here", False) else root
+    try:
+        relative_cwd = cwd.relative_to(root).as_posix()
+    except ValueError as exc:
+        raise RelayError("--here 只能在当前 Git 仓库内使用。") from exc
     before = snapshot(root)
+    if caller != root:
+        print(f"执行目录：{display_cwd(relative_cwd)}", file=sys.stderr, flush=True)
     start = time.monotonic()
     try:
-        proc = subprocess.run(command, cwd=root, check=False)
+        proc = subprocess.run(command, cwd=cwd, check=False)
     except OSError as exc:
         raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
     after = snapshot(root)
+    entry = {"command": command, "cwd": relative_cwd, "exit_code": proc.returncode, "recorded_at": now(),
+             "duration_seconds": round(time.monotonic() - start, 3),
+             "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]}
     # Do not silently overwrite a newer handoff if another writer changed it.
     if load(root) != data:
         raise RelayError("执行期间交接记录被其他进程修改；未覆盖，请重新核对。")
-    data["records"].append({"command": command, "exit_code": proc.returncode, "recorded_at": now(),
-                            "duration_seconds": round(time.monotonic() - start, 3),
-                            "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]})
+    data["records"].append(entry)
     write(root, data)
     print(f"已记录退出码 {proc.returncode}。", flush=True)
     return 0 if proc.returncode == 0 else 1
@@ -203,7 +222,8 @@ def resume(root: Path) -> int:
         fresh = rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run")
         state = "通过" if rec.get("exit_code") == 0 else "失败"
         freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
-        print(f"- {shlex.join(rec['command'])}: {state}（退出码 {rec['exit_code']}；{freshness}；{rec['recorded_at']}）")
+        print(f"- {shlex.join(rec['command'])}: {state}（退出码 {rec['exit_code']}；{freshness}；"
+              f"执行目录：{display_cwd(rec.get('cwd'))}；{rec['recorded_at']}）")
     if not data["records"]:
         print("- 未记录；测试状态未知")
     return 0
