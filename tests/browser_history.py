@@ -2,7 +2,9 @@
 
 import json
 import os
+import stat
 import unittest
+from urllib.parse import urlencode
 
 from playwright.sync_api import sync_playwright
 
@@ -31,6 +33,86 @@ def launch(pw, allow_cache=False):
 
 
 class HistoryTests(RelayTestCase):
+    def assert_draft(self, tab, draft, revision):
+        self.assertEqual(tab.locator("form").count(), 1)
+        self.assertEqual(tab.locator("[name=revision]").input_value(), revision)
+        for key, value in draft.items():
+            self.assertEqual(tab.locator(f"#{key}").input_value(), value)
+
+    def test_oversize_stays_editable_through_exact_boundary_and_conflict(self):
+        self.relay("save", "--goal", "A", "--next", "B")
+        with sync_playwright() as pw:
+            browser = launch(pw)
+            tab = browser.new_page()
+            tab.goto(f"http://127.0.0.1:{self.server.server_port}/")
+            revision = tab.locator("[name=revision]").input_value()
+            draft = dict(goal="中" * 3600, next=" &+*~", done="\n🙂\n</textarea>", blocker="<>")
+            for key, value in draft.items():
+                tab.locator(f"#{key}").fill(value)
+            # HTML forms use CRLF and encode ~ but leave * unescaped.
+            fields = dict(draft, token=self.server.token, done=draft["done"].replace("\n", "\r\n"))
+            size = len(urlencode(fields, safe="*").replace("~", "%7E"))
+            requests = []
+            tab.on("request", lambda r: requests.append(len(r.post_data_buffer)) if r.method == "POST" else None)
+            self.relay("save", "--next", "C")
+            original = path_for(self.root).read_bytes()
+            for budget in (32959, 32769):
+                draft["blocker"] = "<>" + "x" * (budget - size)
+                tab.locator("#blocker").fill(draft["blocker"])
+                tab.locator("button[type=submit]").click()
+                self.assertEqual(requests, [])
+                self.assertIn(str(budget), tab.get_by_role("alert").inner_text())
+                self.assert_draft(tab, draft, revision)
+                self.assertEqual(path_for(self.root).read_bytes(), original)
+            draft["blocker"] = draft["blocker"][:-1]
+            tab.locator("#blocker").fill(draft["blocker"])
+            self.assertEqual(submit(tab), 409)
+            self.assertEqual(requests, [32768 + len("&revision=" + revision)])
+            self.assertIn("C", tab.locator(".saved").all_text_contents())
+            self.assertEqual(path_for(self.root).read_bytes(), original)
+            self.assert_draft(tab, draft, self.get_form()["revision"])
+            self.assertEqual(submit(tab), 303)
+            self.assertEqual(json.loads(path_for(self.root).read_bytes())["blockers"], [draft["blocker"]])
+            browser.close()
+
+    def test_write_lock_error_preserves_stale_draft_for_review_and_resubmit(self):
+        self.relay("save", "--goal", "A", "--next", "B")
+        lock = path_for(self.root).with_suffix(".lock")
+        mode = lock.stat().st_mode
+        with sync_playwright() as pw:
+            browser = launch(pw)
+            tab = browser.new_page()
+            tab.goto(f"http://127.0.0.1:{self.server.server_port}/")
+            revision = tab.locator("[name=revision]").input_value()
+            draft = dict(goal='Task "A"', next="<Next>", done="\n</textarea><b>draft</b>", blocker="A & B")
+            for key, value in draft.items():
+                tab.locator(f"#{key}").fill(value)
+            self.relay("save", "--next", "C")
+            original = path_for(self.root).read_bytes()
+            try:
+                lock.chmod(stat.S_IREAD)
+                if os.access(lock, os.W_OK):
+                    self.skipTest("process can still write a read-only lock")
+                self.assertEqual(submit(tab), 400)
+            finally:
+                lock.chmod(mode)
+            self.assertIn("保存失败", tab.get_by_role("alert").inner_text())
+            self.assert_draft(tab, draft, revision)
+            self.assertIn("C", tab.locator(".saved").all_text_contents())
+            self.assertEqual(path_for(self.root).read_bytes(), original)
+            tab.locator("#next").fill("Corrected")
+            self.assertEqual(submit(tab), 409)
+            self.assertEqual(path_for(self.root).read_bytes(), original)
+            self.relay("save", "--next", "D")
+            self.assertEqual(submit(tab), 409)
+            self.assertIn("D", tab.locator(".saved").all_text_contents())
+            self.assertEqual(json.loads(path_for(self.root).read_bytes())["next_action"], "D")
+            self.assertEqual(submit(tab), 303)
+            saved = json.loads(path_for(self.root).read_bytes())
+            self.assertEqual([saved["goal"], saved["next_action"], *saved["done_claims"], *saved["blockers"]],
+                             [draft["goal"], "Corrected", draft["done"].strip(), draft["blocker"]])
+            browser.close()
+
     def test_back_after_save(self):
         self.check_history(save_first=True)
 

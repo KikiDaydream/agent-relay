@@ -156,6 +156,7 @@ class BrowserUITests(RelayTestCase):
         self.assertEqual(status, 200)
         self.assertIn("尚未保存", page)
         self.assertIn('autocomplete="off"', page)
+        self.assertFalse((self.root / cli.DIR).exists())
         form = self.form(page)
         form.update(goal="修复缓存", next="检查测试", done="修改一\n修改二", blocker="失败")
         self.assertEqual(self.post(form)[0], 303)
@@ -227,7 +228,11 @@ class BrowserUITests(RelayTestCase):
             self.assertIn("任务", self.relay("resume").stdout)
         if not os.access(lock, os.W_OK):
             self.relay("save", "--goal", "不可写", expected=2)
-            self.assertEqual(self.post(dict(expected, goal="不可写"))[0], 400)
+            draft = dict(expected, goal="不可写", next="草稿", done="<&>", blocker="阻碍")
+            status, page = self.post(draft)
+            self.assertEqual(status, 400)
+            self.assertIn("保存失败", page)
+            self.assertEqual(self.form(page), draft)
             self.assertEqual(self.get_form(), expected)
 
     def test_readers_do_not_create_missing_lock_or_hide_bad_data(self):
@@ -252,6 +257,76 @@ class BrowserUITests(RelayTestCase):
         self.assertEqual(self.request("GET", "/")[0], 500)
         self.assertIn("交接记录无法读取", self.relay("resume", expected=2).stderr)
         self.assertFalse(lock.exists())
+
+    def test_save_error_keeps_escaped_draft_even_if_dashboard_cannot_load(self):
+        self.relay("save", "--goal", "A", "--next", "继续")
+        draft = {**self.get_form(), **{k: f'草稿{k}</textarea>&"' for k in ui.FIELDS}}
+        checkpoint = cli.path_for(self.root)
+        original = checkpoint.read_bytes()
+        with patch.object(os, "replace", side_effect=PermissionError("<denied>")) as replace:
+            status, page = self.post(draft)
+        replace.assert_called_once()
+        self.assertEqual(status, 400)
+        self.assertIn("保存失败", page)
+        self.assertIn("&lt;denied&gt;", page)
+        self.assertEqual(self.form(page), draft)
+        self.assertEqual(checkpoint.read_bytes(), original)
+        self.assertFalse(list(checkpoint.parent.glob(".relay-*.tmp")))
+        checkpoint.write_text("broken", encoding="utf-8")
+        status, page = self.post(draft)
+        self.assertEqual(status, 400)
+        self.assertIn("无法核对", page)
+        self.assertIn('autocomplete="off"', page)
+        self.assertEqual(self.form(page), draft)
+        for key in ui.FIELDS:
+            self.assertIn(escape(draft[key]), page)
+            self.assertNotIn(draft[key], page)
+        self.assertEqual(checkpoint.read_bytes(), b"broken")
+        checkpoint.write_bytes(original)
+        self.relay("save", "--goal", "B")
+        self.assertEqual(self.post(self.form(page))[0], 409)
+        self.assertEqual(self.get_form()["goal"], "B")
+
+    @unittest.skipUnless(os.name == "nt", "Windows replace sharing rules")
+    def test_first_writer_retries_only_brief_legacy_reader_contention(self):
+        self.relay("save", "--goal", "A", "--next", "继续")
+        target = cli.path_for(self.root)
+        lock = target.with_suffix(".lock")
+        original = target.read_bytes()
+        args = cli.parser().parse_args(["save", "--goal", "B"])
+        replace = os.replace
+        for persistent in (True, False):
+            lock.unlink()
+            self.assertEqual(cli.load_versioned(self.root)[1], cli.sha(original))
+            self.assertFalse(lock.exists())
+            with self.subTest(persistent=persistent), target.open("rb") as reader:
+                # Keep the same kind of handle as Path.read_bytes() open across
+                # the first actual replace. Release it only after a real failure.
+                self.assertEqual(reader.read(), original)
+                failures = []
+
+                def attempt(src, dst):
+                    self.assertTrue(lock.exists())
+                    try:
+                        replace(src, dst)
+                    except PermissionError as exc:
+                        failures.append(exc.winerror)
+                        if not persistent:
+                            reader.close()
+                        raise
+
+                with patch.object(os, "replace", attempt):
+                    if persistent:
+                        with self.assertRaises(PermissionError):
+                            cli.save(self.root, args)
+                        self.assertEqual(target.read_bytes(), original)
+                        self.assertLessEqual(len(failures), 6)
+                    else:
+                        self.assertEqual(cli.save(self.root, args), 0)
+                        self.assertEqual(cli.load(self.root)["goal"], "B")
+                self.assertTrue(failures)
+                self.assertTrue(set(failures) <= {5, 32, 33})
+                self.assertFalse(list(target.parent.glob(".relay-*.tmp")))
 
     def test_update_during_conflict_render_requires_another_review(self):
         stale = dict(self.get_form(), goal="草稿", next="继续")
@@ -343,10 +418,27 @@ class BrowserUITests(RelayTestCase):
 
     def test_record_does_not_lock_command_or_overwrite_newer_save(self):
         self.relay("save", "--goal", "A", "--next", "继续")
-        result = self.relay("record", "--", sys.executable, "-B", "-m", "relay", "save",
-                            "--goal", "B", expected=2)
-        self.assertIn("执行期间", result.stderr)
+        command = ("from relay.cli import main; open('runs', 'a').write('x'); "
+                   "raise SystemExit(main(['save', '--goal', 'B']))")
+        result = self.relay("record", "--", sys.executable, "-B", "-c", command, expected=2)
+        for message in ("命令已执行", "未记录", "执行期间"):
+            self.assertIn(message, result.stderr)
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
         self.assertEqual(self.get_form()["goal"], "B")
+        self.assertEqual(cli.load(self.root)["records"], [])
+
+    def test_record_reports_replace_failure_without_repeating_command(self):
+        self.relay("save", "--goal", "A", "--next", "继续")
+        checkpoint = cli.path_for(self.root)
+        original = checkpoint.read_bytes()
+        args = cli.parser().parse_args(["record", "--", sys.executable, "-c", "open('runs', 'a').write('x')"])
+        with patch.object(os, "replace", side_effect=OSError("disk full")) as replace:
+            with self.assertRaisesRegex(cli.RelayError, "命令已执行.*未记录.*disk full"):
+                cli.record(self.root, args)
+        replace.assert_called_once()
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        self.assertEqual(checkpoint.read_bytes(), original)
+        self.assertFalse(list(checkpoint.parent.glob(".relay-*.tmp")))
 
     def test_concurrent_tabs_and_servers_have_one_winner(self):
         for server in (self.server, self.start_server()):
@@ -394,8 +486,15 @@ class BrowserUITests(RelayTestCase):
         self.assertIn("确认覆盖并保存", page)
         self.assertEqual(self.post(dict(self.form(page), next=retry["next"]))[0], 303)
         current = self.get_form()
-        self.assertEqual(self.post(sized(current, 32769))[0], 400)
-        self.assertEqual(self.post(sized(empty, 32769))[0], 400)
+        status, page = self.post(sized(current, 32769))
+        self.assertEqual((status, page), (400, "Invalid request size"))
+        oversized = sized(empty, 32769)
+        status, page = self.post(oversized)
+        self.assertEqual(status, 400)
+        self.assertIn("超过 32768 字节", page)
+        self.assertEqual(self.form(page), oversized)
+        self.assertEqual(self.post(sized(self.form(page), 32768))[0], 409)
+        self.assertEqual(self.get_form(), current)
         self.assertEqual(self.post(dict(sized(empty, 32768), extra="x"))[0], 400)
         duplicate = [*sized(empty, 32768).items(), ("revision", "missing")]
         self.assertEqual(self.post(duplicate)[0], 400)

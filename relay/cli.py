@@ -21,6 +21,7 @@ else:
 
 VERSION = 1
 DIR = ".agent-relay"
+MISSING_CHECKPOINT = "没有交接记录，请先运行 relay save。"
 _checkpoint_mutex = threading.Lock()
 
 
@@ -136,7 +137,7 @@ def _locked_checkpoint(root: Path, *, read_only: bool = False):
 def load_versioned(root: Path, required: bool = True) -> tuple[dict | None, str]:
     with _locked_checkpoint(root, read_only=True) as (data, revision):
         if required and data is None:
-            raise RelayError("没有交接记录，请先运行 relay save。")
+            raise RelayError(MISSING_CHECKPOINT)
         return data, revision
 
 
@@ -155,7 +156,17 @@ def _write_checkpoint(root: Path, data: dict) -> None:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, prefix=".relay-", suffix=".tmp", delete=False, newline="\n") as f:
             name = f.name
             f.write(payload)
-        os.replace(name, target)
+        # A reader of a legacy checkpoint can still have it open when the
+        # first writer creates the lock. Windows may report this as access
+        # denied. Retry only the atomic replacement, still under the lock.
+        for attempt in range(6):
+            try:
+                os.replace(name, target)
+                break
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
+                    raise
+                time.sleep(0.01 * 2**attempt)
     finally:
         if name and os.path.exists(name):
             os.unlink(name)
@@ -204,25 +215,36 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
 
 
 def record(root: Path, args) -> int:
-    _, expected_revision = load_versioned(root)
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
         raise RelayError("请提供命令，例如 relay record -- python check.py。")
+    target = path_for(root)
+    if not target.exists():
+        raise RelayError(MISSING_CHECKPOINT)
+    with _locked_checkpoint(root) as (data, expected_revision):
+        if data is None:
+            raise RelayError(MISSING_CHECKPOINT)
+        if target.is_symlink():
+            raise RelayError("交接记录不能是符号链接。")
+    # The command itself may use Relay, so hold no lock across either snapshot or execution.
     before = snapshot(root)
     start = time.monotonic()
     try:
         proc = subprocess.run(command, cwd=root, check=False)
     except OSError as exc:
         raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
-    after = snapshot(root)
-    entry = {"command": command, "exit_code": proc.returncode, "recorded_at": now(),
-             "duration_seconds": round(time.monotonic() - start, 3),
-             "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]}
-    with _locked_checkpoint(root) as (data, revision):
-        if revision != expected_revision:
-            raise StaleCheckpoint("执行期间交接记录被其他进程修改；未覆盖，请重新核对。")
-        data["records"].append(entry)
-        _write_checkpoint(root, data)
+    try:
+        after = snapshot(root)
+        entry = {"command": command, "exit_code": proc.returncode, "recorded_at": now(),
+                 "duration_seconds": round(time.monotonic() - start, 3),
+                 "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]}
+        with _locked_checkpoint(root) as (data, revision):
+            if revision != expected_revision:
+                raise StaleCheckpoint("执行期间交接记录被其他进程修改，未覆盖，请重新核对。")
+            data["records"].append(entry)
+            _write_checkpoint(root, data)
+    except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise RelayError(f"命令已执行（退出码 {proc.returncode}），但未记录结果：{exc}") from exc
     print(f"已记录退出码 {proc.returncode}。", flush=True)
     return 0 if proc.returncode == 0 else 1
 
