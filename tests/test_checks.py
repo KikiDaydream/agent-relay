@@ -1,10 +1,12 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import call, patch
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from relay import checks, cli
 from relay.checks import latest_checks
 from relay.cli import RelayError
 
@@ -71,6 +73,21 @@ class LatestChecksTests(unittest.TestCase):
                     latest_checks([self.record, bad, self.record], self.current)
         with self.assertRaisesRegex(RelayError, "第 2 条"):
             latest_checks([self.record, None], self.current)
+
+    def test_all_records_validate_before_only_the_last_appends_are_evaluated(self):
+        old = self.record
+        failed = dict(old, cwd=".", exit_code=7, changed_during_run=True, recorded_at="earlier")
+        other = dict(old, cwd="pkg", exit_code=3)
+        with patch.object(checks, "record_freshness", wraps=cli.record_freshness) as freshness:
+            with self.assertRaisesRegex(RelayError, "第 2 条命令记录的执行期间变化标记无效"):
+                latest_checks([old, dict(old, changed_during_run=0), None, other, failed], self.current)
+            freshness.assert_not_called()
+            latest = latest_checks([old, other, failed], self.current)
+            self.assertEqual(freshness.call_args_list, [call(failed, self.current), call(other, self.current)])
+        self.assertEqual([entry["exit_code"] for entry in latest], [7, 3])
+        self.assertIs(latest[0]["current"], False)
+        self.assertIs(latest[1]["current"], True)
+        self.assertNotIn("cwd", old)
 
 
 if __name__ == "__main__":

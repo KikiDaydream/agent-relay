@@ -1912,6 +1912,85 @@ sys.exit(rc)
                 self.assertIn("第 1 条命令记录", rejected.stderr)
                 self.assertEqual(rejected.stdout, "")
 
+    def test_checks_reject_null_while_resume_preserves_directory_values(self):
+        self.save()
+        path = cli.path_for(self.root)
+        data = json.loads(path.read_bytes())
+        marker = path.parent / "do-not-run"
+        command = [sys.executable, "-B", "-c", "import sys; open(sys.argv[1], 'w').close()", str(marker)]
+        old = {"command": command, "recorded_at": "2026-01-01", "exit_code": 0,
+               "fingerprint": data["snapshot"]["fingerprint"], "changed_during_run": False}
+        root = dict(old, cwd=".", exit_code=7, changed_during_run=True, recorded_at="2025-01-01")
+        child = dict(old, cwd="项目🚀", exit_code=3)
+        self.env["PYTHONIOENCODING"] = "ascii"
+        path.write_bytes(json.dumps(dict(data, records=[old, child, root])).encode("ascii"))
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        result = self.relay("checks")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(repr(child["cwd"]).encode("ascii", "backslashreplace").decode("ascii"), result.stdout)
+        latest = json.loads(self.relay("checks", "--json").stdout)["latest_checks"]
+        self.assertEqual([(r["cwd"], r["exit_code"]) for r in latest], [(".", 7), ("项目🚀", 3)])
+        self.assertIs(latest[0]["current"], False)
+        self.assertIs(latest[1]["current"], True)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+        self.env["PYTHONIOENCODING"] = "utf-8"
+        path.write_bytes(json.dumps(dict(data, records=[old, dict(old, cwd=None), child, root])).encode("ascii"))
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        for options in ((), ("--json",)):
+            result = self.relay("checks", *options)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            self.assertIn("第 2 条命令记录的执行目录 cwd 无效", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+        legacy, unknown, subdir, explicit = json.loads(self.relay("resume", "--json").stdout)["records"]
+        self.assertNotIn("cwd", legacy)
+        self.assertIsNone(unknown["cwd"])
+        self.assertEqual((subdir["cwd"], explicit["cwd"]), (child["cwd"], "."))
+        for view in self.views():
+            self.assertEqual(view.count("旧版固定在仓库根目录执行"), 1)
+            self.assertEqual(view.count("未知（记录中的 cwd 为 null）"), 1)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permits literal backslashes, colons and line feeds")
+    def test_checks_preserve_real_record_here_directories_even_after_removal(self):
+        self.save()
+        path = cli.path_for(self.root)
+        marker = path.parent / "runs"
+        names = [r"a\b", "a/b", "c:dir", "C:dir", r"a\b/pkg", "pkg/..\n", r"a/b\pkg"]
+        command = [sys.executable, "-B", "-c",
+                   "import os, sys; from pathlib import Path; "
+                   "p = Path.cwd().relative_to(Path(sys.argv[1]).resolve()).as_posix(); "
+                   "open(sys.argv[2], 'ab').write(os.fsencode(p) + b'\\0')",
+                   str(self.root), str(marker), "a b", "", r"x\y"]
+        for name in names:
+            folder = self.root / name
+            folder.mkdir(parents=True, exist_ok=True)
+            result = self.relay("record", "--here", "--", *command, cwd=folder)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        self.assertEqual([r["cwd"] for r in json.loads(before[0])["records"]], names)
+        observed = b"".join(os.fsencode(name) + b"\0" for name in names)
+        self.assertEqual(marker.read_bytes(), observed)
+        for removed in (False, True):
+            if removed:
+                for name in reversed(names):
+                    (self.root / name).rmdir()
+            with self.subTest(removed=removed):
+                result = self.relay("checks", "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                latest = json.loads(result.stdout)["latest_checks"]
+                self.assertEqual([item["cwd"] for item in latest], names[::-1])
+                self.assertTrue(all(item["command"] == command for item in latest))
+                text = self.relay("checks")
+                self.assertEqual(text.returncode, 0, text.stderr)
+                lines = text.stdout.splitlines()
+                self.assertEqual(len(lines), len(names) + 1)
+                for line, name in zip(lines[1:], reversed(names)):
+                    self.assertIn(f"执行目录 {name!r}；退出码 0", line)
+                self.assertEqual(marker.read_bytes(), observed)
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
     def test_checks_empty_history_and_invalid_directory(self):
         self.save()
         self.assertIn("测试状态未知", self.relay("checks").stdout)
