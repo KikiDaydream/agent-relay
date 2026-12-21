@@ -14,7 +14,7 @@ import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .cli import RelayError, StaleCheckpoint, compare_snapshot, load_versioned, save
+from .cli import RelayError, StaleCheckpoint, compare_snapshot, load_versioned, print_text, save
 
 FORM_LIMIT = 32768
 REVISION_PREFIX = "&revision="
@@ -251,13 +251,13 @@ def serve(root: Path, port: int = 0, open_browser: bool = True) -> int:
         raise RelayError("端口必须在 0 到 65535 之间。")
     server = RelayServer(root, port)
     url = f"http://127.0.0.1:{server.server_port}/"
-    print(f"Agent Relay 已启动：{url}（按 Ctrl+C 停止）", flush=True)
+    print_text(f"Agent Relay 已启动：{url}（按 Ctrl+C 停止）", flush=True)
     if open_browser:
         webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nAgent Relay 已停止。")
+        print_text("\nAgent Relay 已停止。")
     finally:
         server.server_close()
     return 0

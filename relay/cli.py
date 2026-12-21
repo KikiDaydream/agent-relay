@@ -34,6 +34,24 @@ class StaleCheckpoint(RelayError):
     pass
 
 
+def print_text(message: str, *, file=None, end="\n", flush=False) -> None:
+    """Escape unsupported characters before writing, without changing the caller's stream."""
+    stream = sys.stdout if file is None else file
+    encoding = getattr(stream, "encoding", None)
+    if isinstance(encoding, str):
+        try:
+            message.encode(encoding)
+        except UnicodeEncodeError:
+            message = message.encode(encoding, "backslashreplace").decode(encoding)
+    print(message, file=stream, end=end, flush=flush)
+
+
+class _RelayParser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        if message:
+            print_text(message, file=sys.stderr if file is None else file, end="")
+
+
 def git(root: Path, *args: str, check: bool = True) -> bytes:
     p = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
     if check and p.returncode:
@@ -331,7 +349,7 @@ def list_arg(parser, name, help_text):
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="relay", description="离线保存和检查 Agent 交接记录")
+    p = _RelayParser(prog="relay", description="离线保存和检查 Agent 交接记录")
     sub = p.add_subparsers(dest="action", required=True)
     s = sub.add_parser("save", help="保存任务和当前 Git 状态")
     s.add_argument("--goal", help="任务目标；首次保存必填")
@@ -371,7 +389,7 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
                 "blockers": args.blocker if args.blocker is not None else previous.get("blockers", []),
                 "snapshot": current, "records": previous.get("records", [])}
         _write_checkpoint(root, data)
-    print(f"交接已保存：{path_for(root)}")
+    print_text(f"交接已保存：{path_for(root)}")
     return 0
 
 
@@ -406,7 +424,7 @@ def record(root: Path, args) -> int:
             _write_checkpoint(root, data)
     except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
         raise RelayError(f"命令已执行（退出码 {proc.returncode}），但未记录结果：{exc}") from exc
-    print(f"已记录退出码 {proc.returncode}。", flush=True)
+    print_text(f"已记录退出码 {proc.returncode}。", flush=True)
     return 0 if proc.returncode == 0 else 1
 
 
@@ -431,30 +449,30 @@ def resume(root: Path, as_json: bool = False) -> int:
                   "records": records}
         print(json.dumps(result, ensure_ascii=True, allow_nan=False))
         return 0
-    print("# Agent Relay 交接\n")
-    print(f"目标（自述，未验证）：{data.get('goal', '未提供')}\n下一步（自述，未验证）：{data.get('next_action', '未提供')}")
+    print_text("# Agent Relay 交接\n")
+    print_text(f"目标（自述，未验证）：{data.get('goal', '未提供')}\n下一步（自述，未验证）：{data.get('next_action', '未提供')}")
     for title, key in (("已完成（自述，未验证）", "done_claims"), ("阻碍（自述，未验证）", "blockers")):
-        print(f"\n{title}：")
+        print_text(f"\n{title}：")
         for value in data.get(key, []):
-            print(f"- {value}")
+            print_text(f"- {value}")
         if not data.get(key):
-            print("- 未提供")
-    print(f"\nGit：{current['branch']} @ {current['head'][:12]}")
-    print("相对保存时：" + {True: "已变化", False: "未发现变化", None: "无法确认"}[changes["drifted"]])
+            print_text("- 未提供")
+    print_text(f"\nGit：{current['branch']} @ {current['head'][:12]}")
+    print_text("相对保存时：" + {True: "已变化", False: "未发现变化", None: "无法确认"}[changes["drifted"]])
     for item in metadata:
-        print(f"- {item}")
+        print_text(f"- {item}")
     for name in changes["changed_files"]:
-        print(f"- 文件变化：{name}")
-    print("\n命令记录（未重新执行）：")
+        print_text(f"- 文件变化：{name}")
+    print_text("\n命令记录（未重新执行）：")
     for rec in data["records"]:
         fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         code = rec.get("exit_code")
         state = "未知" if code is None else ("通过" if code == 0 else "失败")
         freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
         command = shlex.join(rec.get("command", [])) or "未提供命令"
-        print(f"- {command}: {state}（退出码 {rec.get('exit_code', '未知')}；{freshness}；{rec.get('recorded_at', '时间未知')}）")
+        print_text(f"- {command}: {state}（退出码 {rec.get('exit_code', '未知')}；{freshness}；{rec.get('recorded_at', '时间未知')}）")
     if not data["records"]:
-        print("- 未记录；测试状态未知")
+        print_text("- 未记录；测试状态未知")
     return 0
 
 
@@ -474,8 +492,8 @@ def main(argv=None) -> int:
             return serve(root, args.port, open_browser=not args.no_browser)
         return resume(root, as_json=args.json)
     except RelayError as exc:
-        print(f"relay: {exc}", file=sys.stderr)
+        print_text(f"relay: {exc}", file=sys.stderr)
         return 2
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"relay: 无法完成操作：{exc}", file=sys.stderr)
+        print_text(f"relay: 无法完成操作：{exc}", file=sys.stderr)
         return 2
