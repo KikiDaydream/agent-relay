@@ -433,11 +433,9 @@ def resume(root: Path, as_json: bool = False) -> int:
     current, metadata, changes = _snapshot_changes(root, data["snapshot"])
     if as_json:
         records = []
-        for rec in data["records"]:
-            if type(rec.get("exit_code")) is not int:
-                raise RelayError("交接记录中的命令退出码无效。")
-            if "changed_during_run" in rec and rec["changed_during_run"] is not None and type(rec["changed_during_run"]) is not bool:
-                raise RelayError("交接记录中的执行期间变化标记无效。")
+        for number, rec in enumerate(data["records"], start=1):
+            if warning := record_warning(rec, number):
+                raise RelayError(warning)
             records.append({"command": rec["command"], "exit_code": rec["exit_code"],
                             "recorded_at": rec["recorded_at"],
                             "current": rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False,

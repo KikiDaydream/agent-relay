@@ -798,6 +798,46 @@ sys.exit(rc)
         self.assertEqual(data["git"]["changed_files"], ["新文件.txt"])
         self.assertFalse(data["records"][0]["current"])
 
+    def test_resume_json_rejects_damaged_history_atomically(self):
+        self.save()
+        path = cli.path_for(self.root)
+        data = json.loads(path.read_bytes())
+        marker = self.root / "unexpected-rerun"
+        command = [sys.executable, "-c", "from pathlib import Path; Path('unexpected-rerun').touch()"]
+        first = {"command": [*command, "first"], "recorded_at": "2026-01-01", "exit_code": 0,
+                 "fingerprint": data["snapshot"]["fingerprint"], "changed_during_run": False}
+        last = dict(first, command=[*command, "last"], exit_code=7, changed_during_run=None)
+        legacy = dict(first, command=[*command, ""])
+        del legacy["changed_during_run"]
+        for case, middle, reason in (
+            ("valid", legacy, None),
+            ("null", None, "对象"),
+            ("command", dict(first, command="invalid"), "参数"),
+            ("recorded_at", dict(first, recorded_at=[]), "时间"),
+            ("exit_code", dict(first, exit_code=False), "退出码"),
+        ):
+            with self.subTest(case=case):
+                data["records"] = [first, middle, last]
+                path.write_text(json.dumps(data), encoding="utf-8")
+                before = path.read_bytes(), path.stat().st_mtime_ns
+                result = self.relay("resume", "--json")
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+                self.assertFalse(marker.exists())
+                self.assertNotIn("Traceback", result.stderr)
+                if reason is not None:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("第 2 条命令记录", result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    continue
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                records = json.loads(result.stdout)["records"]
+                self.assertEqual([r["command"] for r in records], [r["command"] for r in data["records"]])
+                self.assertEqual([r["exit_code"] for r in records], [0, 0, 7])
+                for rec, current, flag in zip(records, (True, False, False), (False, None, None)):
+                    self.assertIs(rec["current"], current)
+                    self.assertIs(rec["changed_during_run"], flag)
+
     def test_matching_record_requires_explicit_false_in_all_views(self):
         from relay.ui import render
 
