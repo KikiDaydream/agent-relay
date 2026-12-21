@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager, suppress
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -167,9 +168,12 @@ def _write_checkpoint(root: Path, data: dict) -> None:
                 if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
                     raise
                 time.sleep(0.01 * 2**attempt)
-    finally:
-        if name and os.path.exists(name):
-            os.unlink(name)
+    except BaseException:
+        # A failed cleanup must not replace an interrupt at the commit boundary.
+        if name:
+            with suppress(OSError):
+                os.unlink(name)
+        raise
 
 
 def list_arg(parser, name, help_text):
@@ -222,6 +226,22 @@ def _command_status(proc: subprocess.Popen | None) -> str:
     return f"命令已执行（退出码 {proc.returncode}）"
 
 
+def _confirm_record(exit_code: int) -> None:
+    message = f"已记录退出码 {exit_code}。"
+    out = sys.stdout
+    if out is sys.__stdout__ and isinstance(out, io.TextIOWrapper) and not out.isatty():
+        # A failed BufferedWriter.flush() leaves bytes for Python to retry at
+        # shutdown, replacing the CLI's exit code with 120. Bypass it for this line.
+        out.flush()
+        line = (message + os.linesep).encode(out.encoding, out.errors)
+        out = out.buffer.raw if isinstance(out.buffer, io.BufferedWriter) else out.buffer
+    else:
+        line = message + "\n"
+    if out is None or out.write(line) != len(line):
+        raise OSError("记录确认信息输出不完整。")
+    out.flush()
+
+
 def record(root: Path, args) -> int:
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
@@ -242,15 +262,20 @@ def record(root: Path, args) -> int:
     try:
         # Keep the handle so an interrupted wait can report what we actually observed.
         proc = subprocess.Popen(command, cwd=root)
-        with proc:
-            try:
-                proc.wait()
-            except BaseException:
-                # Match subprocess.run's cleanup without masking the original interrupt.
-                if proc.returncode is None:
+        try:
+            proc.wait()
+        except BaseException:
+            # No pipes to close. Popen.__exit__ could wait again and mask the
+            # original interrupt, so bound the cleanup wait here instead.
+            if proc.returncode is None:
+                with suppress(OSError):
+                    proc.kill()
+                try:
+                    proc.wait(timeout=0.25)
+                except (OSError, subprocess.TimeoutExpired):
                     with suppress(OSError):
-                        proc.kill()
-                raise
+                        proc.poll()
+            raise
         after = snapshot(root)
         entry = {"command": command, "exit_code": proc.returncode, "recorded_at": now(),
                  "duration_seconds": round(time.monotonic() - start, 3),
@@ -263,7 +288,7 @@ def record(root: Path, args) -> int:
             recorded = None
             _write_checkpoint(root, data)
             recorded = True
-        print(f"已记录退出码 {proc.returncode}。", flush=True)
+        _confirm_record(proc.returncode)
     except KeyboardInterrupt:
         if recorded is None:
             state = "无法确认结果是否已写入"
