@@ -468,6 +468,46 @@ class BrowserUITests(RelayTestCase):
             self.assertEqual(self.post(dict(draft, goal="补全"))[0], 409)
             self.assertEqual(self.get_form()["goal"], "B")
 
+    def test_stale_form_cannot_restore_lists_cleared_by_cli(self):
+        self.relay("save", "--goal", "任务", "--next", "继续")
+        self.relay("record", "--", "git", "rev-parse", "HEAD")
+        path = cli.path_for(self.root)
+        records = json.loads(path.read_bytes())["records"]
+        self.assertEqual(len(records), 1)
+
+        for flags, done, blockers in (
+            (("--clear-blockers",), ["已修改"], []),
+            (("--clear-done",), [], ["待验证"]),
+            (("--clear-done", "--clear-blockers"), [], []),
+        ):
+            with self.subTest(flags=flags):
+                seed = dict(self.get_form(), next="继续", done="已修改", blocker="待验证")
+                self.assertEqual(self.post(seed)[0], 303)
+                stale = self.get_form()
+                self.assertEqual(stale, dict(seed, revision=cli.sha(path.read_bytes())))
+
+                self.relay("save", *flags)
+                saved = path.read_bytes()
+                revision = cli.sha(saved)
+                self.assertNotEqual(revision, stale["revision"])
+                status, page = self.post(stale)
+                self.assertEqual(status, 409)
+                self.assertEqual(path.read_bytes(), saved)
+                self.assertEqual(self.form(page), dict(stale, revision=revision))
+
+                fresh = self.get_form()
+                self.assertEqual(fresh, dict(stale, revision=revision, done="\n".join(done),
+                                             blocker="\n".join(blockers)))
+                self.assertEqual(self.post(dict(fresh, next="复核"))[0], 303)
+                updated = path.read_bytes()
+                self.assertEqual(self.get_form(), dict(fresh, next="复核", revision=cli.sha(updated)))
+                for raw, step in ((saved, "继续"), (updated, "复核")):
+                    data = json.loads(raw)
+                    self.assertEqual(data["next_action"], step)
+                    self.assertEqual(data["done_claims"], done)
+                    self.assertEqual(data["blockers"], blockers)
+                    self.assertEqual(data["records"], records)
+
     def test_cli_record_during_web_save_survives_retry(self):
         self.relay("save", "--goal", "A", "--next", "继续")
         draft = dict(self.get_form(), goal="草稿")
