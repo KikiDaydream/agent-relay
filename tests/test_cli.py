@@ -2017,7 +2017,12 @@ sys.exit(rc)
         self.save()
         path = cli.path_for(self.root)
         marker = path.parent / "runs"
-        names = [r"a\b", "a/b", "c:dir", "C:dir", r"a\b/pkg", "pkg/..\n", r"a/b\pkg"]
+        lower = self.root / "c:dir"
+        lower.mkdir()
+        upper = self.root / "C:dir"
+        if upper.exists() and upper.samefile(lower):
+            upper = self.root / "C:other"
+        names = [r"a\b", "a/b", lower.name, upper.name, r"a\b/pkg", "pkg/..\n", r"a/b\pkg"]
         command = [sys.executable, "-B", "-c",
                    "import os, sys; from pathlib import Path; "
                    "p = Path.cwd().relative_to(Path(sys.argv[1]).resolve()).as_posix(); "
