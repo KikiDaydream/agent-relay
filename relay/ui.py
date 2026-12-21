@@ -83,7 +83,13 @@ def editor(token: str, revision: str, fields: dict, *, confirm: bool = False) ->
 <script>{SIZE_CHECK}</script>'''
 
 
-def render(root: Path, token: str, *, draft: dict | None = None, error: str = "") -> str:
+def saved_rows(saved: dict) -> str:
+    rows = "".join(f'<div class="row"><div class="label">{label}</div><div class="saved">{esc(saved[key]) or "（空）"}</div></div>'
+                   for key, label in FIELDS.items())
+    return f'<div class="rows">{rows}</div>'
+
+
+def render(root: Path, token: str | None, *, draft: dict | None = None, error: str = "") -> str:
     data, revision = load_versioned(root, required=False)
     current = snapshot(root)
     old = data["snapshot"] if data else None
@@ -112,7 +118,6 @@ def render(root: Path, token: str, *, draft: dict | None = None, error: str = ""
     saved = {"goal": (data or {}).get("goal", ""), "next": (data or {}).get("next_action", ""),
              "done": "\n".join((data or {}).get("done_claims", [])),
              "blocker": "\n".join((data or {}).get("blockers", []))}
-    fields = draft if draft is not None else saved
     comparison = ""
     if draft is not None:
         stale = revision != draft["revision"]
@@ -125,15 +130,19 @@ def render(root: Path, token: str, *, draft: dict | None = None, error: str = ""
             error = "交接已被其他窗口或命令行修改。"
         if data or stale:
             error += "请对照已保存内容编辑草稿。确认保存将用草稿覆盖已保存的四项内容，保留命令记录。"
-            rows = "".join(f'<div class="row"><div class="label">{label}</div><div class="saved">{esc(saved[key]) or "（空）"}</div></div>'
-                           for key, label in FIELDS.items())
-            comparison = f'<section class="card"><h2>已保存内容</h2><div class="rows">{rows}</div></section>'
+            comparison = f'<section class="card"><h2>已保存内容</h2>{saved_rows(saved)}</section>'
+    if token is None:
+        subtitle = "只读模式 · 查看任务、命令记录和工作区变化"
+        handoff = saved_rows(saved) if data else '<p class="empty">尚无交接记录。</p>'
+    else:
+        subtitle = "保存当前任务，让下一位接手者知道从哪里继续。"
+        handoff = editor(token, revision, draft if draft is not None else saved, confirm=bool(comparison))
     notice = f'<div class="notice" role="alert">{esc(error)}</div>' if error else ''
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Relay · 任务交接</title><style>{STYLE}</style></head>
 <body><header><div class="brand"><span>◈</span> Agent Relay</div><div class="header-note">本地工作区 · 任务交接</div></header><main>
-<div class="intro"><div><div class="eyebrow">WORKSPACE / HANDOFF</div><h1>把工作交接清楚</h1><p class="subtitle">保存当前任务，让下一位接手者知道从哪里继续。</p></div>{status}</div>
+<div class="intro"><div><div class="eyebrow">WORKSPACE / HANDOFF</div><h1>把工作交接清楚</h1><p class="subtitle">{subtitle}</p></div>{status}</div>
 {notice}<div class="grid"><div class="stack"><section class="card"><div class="card-head"><div><h2>{"你的草稿" if draft else "任务交接"}</h2><div class="small">以下内容由填写者提供，尚未独立验证</div></div><span class="pill neutral">自述</span></div>
-{editor(token, revision, fields, confirm=bool(comparison))}</section>
+{handoff}</section>
 <section class="card"><div class="card-head"><div><h2>命令记录</h2><div class="small">实际执行时的退出码；不会自动重新运行</div></div><span class="pill neutral">{len(old_records)} 条</span></div><div class="rows">{records_html}</div></section></div>
 <div class="stack">{comparison}<section class="card"><div class="card-head"><div><h2>工作区状态</h2><div class="small">与上次保存的快照比较</div></div>{status}</div><div class="rows"><div class="row"><div class="label">仓库</div><div class="value">{esc(root.name)}</div><div class="mono small">{esc(root)}</div></div><div class="row"><div class="label">当前分支 / 提交</div><div class="value">{esc(current['branch'])} <span class="mono">{esc(current['head'][:12])}</span></div></div><div class="row"><div class="label">保存时间</div><div class="value">{esc(data.get('saved_at', '尚未保存') if data else '尚未保存')}</div></div></div></section>
 <section class="card"><div class="card-head"><div><h2>变化明细</h2><div class="small">忽略文件和子模块内部未纳入比较</div></div></div>{detail_html}<div class="actions"><a class="button secondary" href="/">刷新状态</a></div></section>
@@ -144,8 +153,9 @@ def render(root: Path, token: str, *, draft: dict | None = None, error: str = ""
 class RelayServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, root: Path, port: int = 0):
+    def __init__(self, root: Path, port: int = 0, *, read_only: bool = False):
         self.root = root
+        self.read_only = read_only
         self.token = secrets.token_urlsafe(32)
         super().__init__(("127.0.0.1", port), Handler)
 
@@ -176,7 +186,7 @@ class Handler(BaseHTTPRequestHandler):
         if urlsplit(self.path).path != "/":
             return self.respond("Not found", 404)
         try:
-            page = render(self.server.root, self.server.token)
+            page = render(self.server.root, None if self.server.read_only else self.server.token)
         except FORM_ERRORS as exc:
             return self.respond(f"<p>无法读取交接：{esc(exc)}</p>", 500)
         self.respond(page)
@@ -195,6 +205,9 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             if len(body) != length:
                 return self.respond("Incomplete request", 400)
+            # Consume the bounded body first so closing the socket doesn't reset the response on Windows.
+            if self.server.read_only:
+                return self.respond("只读模式下无法保存。", 403)
             page, status = self.save_form(body)
         except FORM_ERRORS as exc:
             return self.respond(f"<p>保存失败：{esc(exc)}</p>", 400)
@@ -254,10 +267,10 @@ class Handler(BaseHTTPRequestHandler):
             return page, 400
 
 
-def serve(root: Path, port: int = 0, open_browser: bool = True) -> int:
+def serve(root: Path, port: int = 0, open_browser: bool = True, *, read_only: bool = False) -> int:
     if not 0 <= port <= 65535:
         raise RelayError("端口必须在 0 到 65535 之间。")
-    server = RelayServer(root, port)
+    server = RelayServer(root, port, read_only=read_only)
     url = f"http://127.0.0.1:{server.server_port}/"
     print(f"Agent Relay 已启动：{url}（按 Ctrl+C 停止）", flush=True)
     if open_browser:
