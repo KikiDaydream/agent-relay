@@ -8,13 +8,12 @@ import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import re
 import secrets
 import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .cli import RelayError, StaleCheckpoint, compare_snapshot, display_cwd, load_versioned, print_text, record_warning, save
+from .cli import REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, display_cwd, load_versioned, print_text, record_warning, save
 
 FORM_LIMIT = 32768
 REVISION_PREFIX = "&revision="
@@ -225,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
         if data.keys() - {"token", "revision", *FIELDS} or any(len(values) != 1 for values in data.values()):
             return "Invalid form fields", 400
         revision = data.get("revision", [""])[0]
-        if not re.fullmatch(r"missing|[0-9a-f]{64}", revision):
+        if not REVISION_PATTERN.fullmatch(revision):
             return "Invalid revision", 400
         draft = {key: data.get(key, [""])[0] for key in FIELDS}
         draft["revision"] = revision

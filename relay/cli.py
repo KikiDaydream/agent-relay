@@ -25,6 +25,7 @@ else:
 VERSION = 1
 DIR = ".agent-relay"
 MISSING_CHECKPOINT = "没有交接记录，请先运行 relay save。"
+REVISION_PATTERN = re.compile(r"missing|[0-9a-f]{64}")
 _checkpoint_mutex = threading.Lock()
 
 
@@ -385,6 +386,9 @@ def parser() -> argparse.ArgumentParser:
     blockers = s.add_mutually_exclusive_group()
     list_arg(blockers, "--blocker", "阻碍，可重复")
     blockers.add_argument("--clear-blockers", dest="blocker", action="store_const", const=[], help="清空阻碍列表")
+    s.add_argument("--if-revision", action="append", metavar="版本",
+                   help="仅在版本与 relay read 的结果一致时保存，missing 表示仅首次创建")
+    sub.add_parser("read", help="以 JSON 读取供编辑的任务内容和版本")
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell", allow_abbrev=False)
     r.add_argument("--here", action="store_true", help="在仓库内的当前目录执行，默认在仓库根目录执行")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
@@ -399,8 +403,25 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def read(root: Path) -> int:
+    data, revision = load_versioned(root, required=False)
+    fields = None
+    if data is not None:
+        goal, next_action = data.get("goal"), data.get("next_action")
+        done, blockers = data.get("done_claims", []), data.get("blockers", [])
+        if not all(isinstance(value, str) and value for value in (goal, next_action)):
+            raise RelayError("交接记录中的任务目标或下一步无效。")
+        for items in (done, blockers):
+            if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                raise RelayError("交接记录中的已完成或阻碍列表无效。")
+        fields = {"goal": goal, "next_action": next_action, "done": done, "blockers": blockers}
+    print(json.dumps({"revision": revision, "self_reported": fields}, ensure_ascii=True, allow_nan=False))
+    return 0
+
+
 def save(root: Path, args, *, expected_revision: str | None = None) -> int:
-    if not (args.goal and args.next_action) and not path_for(root).exists():
+    # A deleted checkpoint is a conflict for an editor holding its previous revision.
+    if expected_revision in (None, "missing") and not (args.goal and args.next_action) and not path_for(root).exists():
         raise RelayError("首次保存需要 --goal 和 --next。")
     current = snapshot(root)
     with _locked_checkpoint(root) as (previous, revision):
@@ -622,8 +643,17 @@ def main(argv=None) -> int:
             from .doctor import doctor
             return doctor(as_json=args.json)
         root = repo_root()
+        if args.action == "read":
+            return read(root)
         if args.action == "save":
-            return save(root, args)
+            revisions = args.if_revision
+            if revisions and (len(revisions) != 1 or not REVISION_PATTERN.fullmatch(revisions[0])):
+                raise RelayError("--if-revision 只能指定一次，值为 missing 或 64 位小写十六进制版本。")
+            try:
+                return save(root, args, expected_revision=revisions[0] if revisions else None)
+            except StaleCheckpoint as exc:
+                print_text(f"relay: {exc}未保存，请重新运行 relay read，核对并合并后再试。", file=sys.stderr)
+                return 3
         if args.action == "record":
             return record(root, args)
         if args.action == "ui":

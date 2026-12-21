@@ -92,7 +92,25 @@ relay record --here -- python -B -m unittest
 
 如果终端或管道的编码无法表示某些字符，Relay 会在自己的提示和错误信息中用反斜杠转义这些字符，例如将“中”显示为 `\u4e2d`。UTF-8 输出和交接文件保留原文。`record` 不转换子进程的输出，也不更改它的编码设置。
 
-`save` 和 `resume` 成功时返回 0。`record` 将命令的实际退出码写入交接文件，命令成功时返回 0，非零时返回 1。Relay 自身出错时返回 2。遇到管道断开等错误时，命令可能已经执行，请先用 `resume` 核对记录，再决定是否重试。
+`save`、`read` 和 `resume` 成功时返回 0。条件保存遇到版本冲突时返回 3。`record` 将命令的实际退出码写入交接文件，命令成功时返回 0，非零时返回 1。Relay 自身出错时返回 2。遇到管道断开等错误时，命令可能已经执行，请先用 `resume` 核对记录，再决定是否重试。
+
+### 多个客户端编辑同一份交接
+
+先用 `relay read` 读取一份供编辑的 JSON 快照。一次读取同时返回 `revision` 和 `self_reported`，后者包含 `goal`、`next_action`、`done`、`blockers` 四项自述。保存时带上**这次读取**的版本。已有交接时，可以在 PowerShell 中先查看内容，再提交修改。
+
+```powershell
+$draft = relay read | ConvertFrom-Json
+$draft.self_reported
+relay save --if-revision "$($draft.revision)" --next "核对回归结果"
+```
+
+没有交接记录时，`read` 输出 `{"revision":"missing","self_reported":null}`，不创建目录或锁文件。此时可用 `relay save --if-revision missing --goal "修复缓存错误" --next "检查测试"` 创建，其他人若已先创建则保存冲突。
+
+- `--if-revision` 只能传一次。已有记录的版本是交接文件原始字节的 SHA-256（64 位小写十六进制）。网页保存、其他客户端保存或追加命令记录都可能改变版本。单独修改工作区文件不会改变它。
+- 保存会在写锁内核对版本。版本不符时退出 **3**，保留现有文件。请重新 `read`，核对并合并新内容后再提交。省略条件时仍按原规则更新指定字段。
+- 参数错误时退出 **2**。`read` 遇到记录无法读取或编辑字段损坏时也退出 **2**，只向标准错误报告，不输出 JSON。
+
+`read` 不扫描工作区，也不输出命令历史。请用 `resume` 查看 Git 变化和命令证据。需要结构化结果时可用 `resume --json`。请勿把另一次调用的内容与 `read` 的版本拼在一起保存。
 
 ## 当前边界
 
