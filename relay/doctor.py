@@ -8,7 +8,8 @@ import re
 import stat
 import sys
 
-from .cli import DIR, RelayError, load, path_for, print_text, repo_root, snapshot, snapshot_fingerprint, valid_branch_ref
+from .cli import (DIR, RelayError, load, lock_exists, path_for, print_text, repo_root,
+                  snapshot, snapshot_fingerprint, valid_branch_ref)
 
 
 def _text(value) -> bool:
@@ -94,6 +95,7 @@ def _check_checkpoint(root: Path) -> dict:
         # Match the writer's refusal to follow links at either location.
         if not stat.S_ISDIR(path.parent.lstat().st_mode):
             raise RelayError(f"交接目录路径无效：{path.parent}")
+        lock_exists(path.with_suffix(".lock"))
         if not stat.S_ISREG(path.lstat().st_mode):
             raise RelayError(f"交接记录路径无效：{path}")
     except FileNotFoundError:

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -280,6 +281,19 @@ def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
         raise RelayError(f"交接记录无法读取，未覆盖原文件：{exc}") from exc
 
 
+def lock_exists(lock: Path) -> bool:
+    """Allow an absent lock on old handoffs, but never follow a link or open a special file."""
+    try:
+        mode = lock.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(mode):
+        raise RelayError("交接锁不能是符号链接。")
+    if not stat.S_ISREG(mode):
+        raise RelayError("交接锁必须是普通文件。")
+    return True
+
+
 @contextmanager
 def _locked_checkpoint(root: Path, *, read_only: bool = False):
     """Serialize Relay readers and writers, including open files that block replace on Windows."""
@@ -290,21 +304,31 @@ def _locked_checkpoint(root: Path, *, read_only: bool = False):
         folder.mkdir(exist_ok=True)
     # Keep the lock file in place: replacing the checkpoint changes its file identity.
     lock = folder / "checkpoint.lock"
-    if lock.is_symlink():
-        raise RelayError("交接锁不能是符号链接。")
-    if read_only and not lock.exists():
+    if not lock_exists(lock) and read_only:
         # Older checkpoints have no lock. Read one atomic file version without
         # creating anything in a potentially read-only repository.
         yield _read_checkpoint(root)
         return
-    with _checkpoint_mutex, lock.open("rb" if read_only else "a+b") as handle:
-        if os.name == "nt":
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            fcntl.flock(handle, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
-        # Closing the handle releases the OS lock even on an exception.
-        yield _read_checkpoint(root)
+    flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT | os.O_APPEND
+    if os.name == "posix":
+        # A FIFO swapped in after lstat must not block open. flock still waits for writers.
+        flags |= os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    with _checkpoint_mutex:
+        try:
+            fd = os.open(lock, flags, 0o666)
+        except OSError as exc:
+            raise RelayError(f"无法打开交接锁：{exc}") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or not lock_exists(lock):
+                raise RelayError("交接锁必须是普通文件。")
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
+            yield _read_checkpoint(root)
+        finally:
+            os.close(fd)
 
 
 def load_versioned(root: Path, required: bool = True) -> tuple[dict | None, str]:
