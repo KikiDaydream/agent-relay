@@ -1094,6 +1094,34 @@ sys.exit(rc)
         self.assertEqual(data["git"]["changed_files"], ["新文件.txt"])
         self.assertFalse(data["records"][0]["current"])
 
+    def test_resume_json_and_doctor_preserve_optional_record_cwd(self):
+        folder = self.root / "项目 🧪"
+        folder.mkdir()
+        self.save()
+        checkpoint = cli.path_for(self.root)
+        runs = checkpoint.parent / "runs"
+        command = [sys.executable, "-B", "-c", "import sys; open(sys.argv[1], 'a').write('x')", str(runs)]
+        result = self.relay("record", "--here", "--", *command, cwd=folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(checkpoint.read_bytes())
+        entry, = data["records"]
+        self.assertEqual(entry["cwd"], folder.name)
+        legacy = entry.copy()
+        del legacy["cwd"]
+        data["records"] = [legacy, entry, dict(entry, cwd=".")]
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+        before = checkpoint.read_bytes(), checkpoint.stat().st_mtime_ns
+        self.assert_doctor("ok")
+        result = self.relay("resume", "--json", cwd=folder)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        old, here, root = json.loads(result.stdout)["records"]
+        self.assertNotIn("cwd", old)
+        self.assertEqual(here, dict(old, cwd=folder.name))
+        self.assertEqual(root, dict(old, cwd="."))
+        self.assertIs(here["current"], True)
+        self.assertEqual((checkpoint.read_bytes(), checkpoint.stat().st_mtime_ns), before)
+        self.assertEqual(runs.read_bytes(), b"x")
+
     def test_resume_json_rejects_damaged_history_atomically(self):
         self.save()
         path = cli.path_for(self.root)
