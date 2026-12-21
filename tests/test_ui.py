@@ -112,13 +112,16 @@ class RelayTestCase(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         return text.getvalue(), page
 
-    def request(self, method, path, body=None, headers=None, server=None):
+    def request(self, method, path, body=None, headers=None, server=None, *, include_headers=False):
         conn = http.client.HTTPConnection("127.0.0.1", (server or self.server).server_port,
                                           timeout=2 * PROCESS_TIMEOUT)
         try:
             conn.request(method, path, body, headers or {})
             response = conn.getresponse()
-            return response.status, response.read().decode("utf-8")
+            text = response.read().decode("utf-8")
+            if include_headers:
+                return response.status, text, response.getheaders()
+            return response.status, text
         finally:
             conn.close()
 
@@ -211,6 +214,71 @@ class ReadOnlyUITests(RelayTestCase):
         self.assertEqual(self.post(fields)[0], 303)
         self.assertEqual(self.post(dict(fields, goal="过期"))[0], 409)
         self.assertEqual(self.get_form()["goal"], "默认可编辑")
+
+    def test_read_only_consumes_only_bounded_complete_requests_before_denial(self):
+        viewer = self.start_server(read_only=True)
+        limit = ui.REQUEST_LIMIT
+        for declared, actual, expected, consumed in (
+            (0, 0, 400, 0), (1, 1, 403, 1), (limit, limit, 403, limit),
+            (limit + 1, limit + 1, 400, 0), (limit, limit - 1, 400, limit - 1),
+        ):
+            with self.subTest(declared=declared, actual=actual):
+                handler = object.__new__(ui.Handler)
+                handler.server = viewer
+                handler.path = "/save"
+                handler.headers = http.client.HTTPMessage()
+                handler.headers["Host"] = f"127.0.0.1:{viewer.server_port}"
+                handler.headers["Content-Type"] = "application/x-www-form-urlencoded"
+                handler.headers["Content-Length"] = str(declared)
+                handler.rfile = io.BytesIO(b"x" * actual)
+                handler.respond = lambda body, status: (status, handler.rfile.tell())
+                with (patch.object(handler.rfile, "read", wraps=handler.rfile.read) as read,
+                      patch.object(handler, "save_form") as form):
+                    self.assertEqual(handler.do_POST(), (expected, consumed))
+                    form.assert_not_called()
+                    if consumed:
+                        read.assert_called_once_with(declared)
+                    else:
+                        read.assert_not_called()
+
+    def test_read_only_hides_token_and_revision_and_isolates_bad_history(self):
+        self.relay("save", "--goal", "初始", "--next", "继续")
+        path = path_for(self.root)
+        data = json.loads(path.read_bytes())
+        first = {"command": ["first<&>"], "recorded_at": "2026-01-01T00:00:00Z",
+                 "exit_code": 0, "fingerprint": data["snapshot"]["fingerprint"], "changed_during_run": False}
+        data["records"] = [first, None, dict(first, command=["last"], exit_code=7)]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        before = self.checkpoint_state()
+        viewer = self.start_server(read_only=True)
+        fields = dict(self.get_form(), token=viewer.token, goal="中" * 3500)
+        revision = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(fields["revision"], revision)
+        # A valid form at the wire limit, including the viewer's own token and current revision.
+        padding = ui.REQUEST_LIMIT - len(urlencode(fields))
+        self.assertTrue(0 < padding <= 8000)
+        fields["done"] = "x" * padding
+        body = urlencode(fields)
+        self.assertEqual(len(body), ui.REQUEST_LIMIT)
+        headers = {"Content-Type": "application/x-www-form-urlencoded",
+                   "Origin": f"http://127.0.0.1:{viewer.server_port}"}
+        status, page, get_headers = self.request("GET", "/", server=viewer, include_headers=True)
+        self.assertEqual(status, 200)
+        for detail in ("first&lt;&amp;&gt;", "第 2 条命令记录无效", "last", "退出码 7"):
+            self.assertIn(detail, page)
+        self.assertEqual(page.count("对应当前快照"), 2)
+        with (patch.object(ui.Handler, "save_form") as form, patch.object(ui, "parse_qs") as parse,
+              patch.object(ui, "save") as write):
+            status, denied, post_headers = self.request("POST", "/save", body, headers, viewer, include_headers=True)
+            self.assertEqual(status, 403)
+            self.assertIn("只读", denied)
+            form.assert_not_called()
+            parse.assert_not_called()
+            write.assert_not_called()
+        for part in (page, str(get_headers), denied, str(post_headers)):
+            self.assertNotIn(viewer.token, part)
+            self.assertNotIn(revision, part)
+        self.assertEqual(self.checkpoint_state(), before)
 
     def test_view_writable_handoff_with_and_without_lock(self):
         saved = {key: f'{key}<script>&"' for key in ui.FIELDS}
