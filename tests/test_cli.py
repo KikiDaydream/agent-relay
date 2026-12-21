@@ -268,6 +268,68 @@ class RelayIntegrationTests(unittest.TestCase):
             self.assert_move_rejected(job, replace_caller)
             self.assert_move_rejected(job, replace_root)
 
+    def test_here_reports_execution_when_root_moves_during_final_snapshot(self):
+        job = self.root / "job"
+        job.mkdir()
+        self.save()
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        before = checkpoint.read_bytes()
+        previous = Path.cwd()
+        real_snapshot = cli.snapshot
+        for phase in ("first", "final", "final_return"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as folder:
+                moved = Path(folder) / "moved"
+                runs = Path(folder) / "runs"
+                command = [sys.executable, "-B", "-c",
+                           "import sys; open(sys.argv[1], 'a').write('x'); sys.exit(7)", str(runs)]
+                calls = 0
+                failures = []
+
+                def snapshot(root):
+                    nonlocal calls
+                    calls += 1
+                    if calls != (1 if phase == "first" else 2):
+                        return real_snapshot(root)
+                    if phase == "final_return":
+                        result = real_snapshot(root)
+                    # Windows holds the current directory open during a rename.
+                    if os.name == "nt":
+                        os.chdir(folder)
+                    self.root.rename(moved)
+                    if os.name == "nt":
+                        os.chdir(moved / "job")
+                    if phase == "final_return":
+                        return result
+                    try:
+                        return real_snapshot(root)
+                    except cli.RelayError as exc:
+                        failures.append(str(exc))
+                        raise
+
+                errors = io.StringIO()
+                try:
+                    os.chdir(job)
+                    with patch.object(cli, "snapshot", snapshot), redirect_stderr(errors):
+                        code = cli.main(["record", "--here", "--", *command])
+                finally:
+                    os.chdir(previous)
+                    if moved.exists():
+                        moved.rename(self.root)
+                message = errors.getvalue()
+                self.assertEqual(code, 2, message)
+                self.assertEqual(checkpoint.read_bytes(), before)
+                if phase != "final_return":
+                    self.assertEqual(len(failures), 1, message)
+                    self.assertIn(failures[0], message)
+                if phase == "first":
+                    self.assertFalse(runs.exists())
+                    self.assertNotIn("命令已执行", message)
+                else:
+                    self.assertEqual(runs.read_bytes(), b"x")
+                    self.assertEqual(message.count("命令已执行（退出码 7）"), 1, message)
+                    for text in ("仓库根目录已变化", "未记录结果", "勿直接重跑"):
+                        self.assertIn(text, message)
+
     @unittest.skipUnless(os.name == "posix", "Rename the process working directory")
     def test_here_resolves_internal_alias_and_never_reenters_swapped_path(self):
         job = self.root / "pkg" / "job"

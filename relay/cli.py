@@ -194,7 +194,8 @@ def _here_location(root: Path) -> _HereLocation:
     return _HereLocation(str(real_root), _directory_id(real_root), caller_id, path)
 
 
-def _check_here(root: Path, expected: _HereLocation | None, exit_code: int | None = None) -> None:
+def _check_here(root: Path, expected: _HereLocation | None, exit_code: int | None = None,
+                *, snapshot_error: Exception | None = None) -> None:
     if expected is None:
         return
     try:
@@ -205,7 +206,10 @@ def _check_here(root: Path, expected: _HereLocation | None, exit_code: int | Non
         pass
     if exit_code is None:
         raise RelayError("--here 当前目录或仓库根目录已变化，未启动命令。")
-    raise RelayError(f"命令已执行（退出码 {exit_code}），但当前目录或仓库根目录已变化，未记录结果。")
+    reason = "当前目录或仓库根目录已变化。"
+    if snapshot_error is not None:
+        reason += f"末次快照失败：{snapshot_error}"
+    raise RelayError(f"命令已执行（退出码 {exit_code}），但未记录结果：{reason}\n请先核对命令效果，勿直接重跑。") from snapshot_error
 
 
 def record(root: Path, args) -> int:
@@ -227,7 +231,12 @@ def record(root: Path, args) -> int:
     except OSError as exc:
         raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
     _check_here(root, here, proc.returncode)
-    after = snapshot(root)
+    try:
+        after = snapshot(root)
+    except (RelayError, OSError, ValueError) as exc:
+        # A moved root can make Git fail before the normal post-snapshot check.
+        _check_here(root, here, proc.returncode, snapshot_error=exc)
+        raise
     _check_here(root, here, proc.returncode)
     entry = {"command": command, "cwd": relative_cwd, "exit_code": proc.returncode, "recorded_at": now(),
              "duration_seconds": round(time.monotonic() - start, 3),
