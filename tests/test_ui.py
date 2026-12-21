@@ -88,7 +88,7 @@ class BrowserUITests(unittest.TestCase):
         self.assertIn("可能过期或执行期间文件变化", page)
 
     def test_record_directories_are_escaped_and_read_only(self):
-        folder = self.root / "项目 A & B's"
+        folder = self.root / "项目 🧪 A & B's"
         folder.mkdir()
         relay = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "run_relay.py")]
         subprocess.run([*relay, "save", "--goal", "任务", "--next", "继续"], cwd=folder, check=True, capture_output=True)
@@ -100,14 +100,17 @@ class BrowserUITests(unittest.TestCase):
         data = json.loads(checkpoint.read_bytes())
         legacy = data["records"][0].copy()
         del legacy["cwd"]
+        labels = (".（仓库根目录）", ".（旧版固定在仓库根目录执行）")
         data["records"].extend([legacy, dict(legacy, cwd='<b>"test"</b>\nnext')])
+        data["records"].extend(dict(legacy, cwd=label) for label in labels)
         checkpoint.write_text(json.dumps(data), encoding="utf-8")
         before = checkpoint.read_bytes()
         status, page = self.request("GET", "/")
         self.assertEqual(status, 200, page)
-        self.assertIn("执行目录：.（仓库根目录）", page)
-        self.assertIn("执行目录：项目 A &amp; B&#x27;s", page)
-        self.assertIn("执行目录：.（旧版固定在仓库根目录执行）", page)
+        self.assertIn("执行目录：&quot;项目 🧪 A &amp; B&#x27;s&quot;", page)
+        for label in labels:
+            self.assertIn(f"执行目录：{label}</div>", page)
+            self.assertIn(f"执行目录：&#x27;{label}&#x27;</div>", page)
         self.assertIn(r"&lt;b&gt;&quot;test&quot;&lt;/b&gt;\nnext", page)
         self.assertNotIn('<b>"test"</b>', page)
         self.assertEqual(checkpoint.read_bytes(), before)

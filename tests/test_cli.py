@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -5,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from relay import cli
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -32,7 +37,7 @@ class RelayIntegrationTests(unittest.TestCase):
 
     def relay(self, *args, cwd=None):
         return subprocess.run([sys.executable, "-B", "-m", "relay", *args], cwd=cwd or self.root, env=self.env,
-                              capture_output=True, text=True, encoding="utf-8")
+                              capture_output=True, text=True, encoding=self.env["PYTHONIOENCODING"])
 
     def save(self):
         p = self.relay("save", "--goal", "完成任务", "--next", "修复失败", "--done", "已修改代码", "--blocker", "测试失败")
@@ -74,7 +79,7 @@ class RelayIntegrationTests(unittest.TestCase):
         self.git("commit", "-qm", "two test suites")
         self.save()
         command = [sys.executable, "-B", "-m", "unittest"]
-        for folder, options, directory, code in ((self.root, [], ".", 0), (pkg, ["--here"], "pkg", 1)):
+        for folder, options, directory, code in ((self.root, [], ".（仓库根目录）", 0), (pkg, ["--here"], "'pkg'", 1)):
             direct = subprocess.run(command, cwd=folder, env=self.env, capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(direct.returncode, code, direct.stderr)
             self.assertIn("Ran 1 test", direct.stderr)
@@ -91,7 +96,7 @@ class RelayIntegrationTests(unittest.TestCase):
         result = self.relay("resume")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("退出码 0；对应当前快照；执行目录：.（仓库根目录）", result.stdout)
-        self.assertIn("退出码 1；对应当前快照；执行目录：pkg", result.stdout)
+        self.assertIn("退出码 1；对应当前快照；执行目录：'pkg'", result.stdout)
         self.assertEqual(checkpoint.read_bytes(), before)
 
     def test_here_preserves_arguments_and_checks_changes_outside_cwd(self):
@@ -116,7 +121,7 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertTrue(record["changed_during_run"])
         result = self.relay("resume")
         self.assertIn("文件变化：app.py", result.stdout)
-        self.assertIn("执行目录：项目 A/a & b's", result.stdout)
+        self.assertIn("执行目录：\"项目 A/a & b's\"", result.stdout)
 
     def test_root_and_legacy_records_are_read_only_from_subdirectory(self):
         pkg = self.root / "viewer"
@@ -133,14 +138,65 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual([rec["cwd"] for rec in data["records"]], [".", "."])
         del data["records"][0]["cwd"]
         checkpoint.write_text(json.dumps(data), encoding="utf-8")
+        labels = (".（仓库根目录）", ".（旧版固定在仓库根目录执行）")
+        for label in labels:
+            folder = self.root / label
+            folder.mkdir()
+            result = self.relay("record", "--here", "--", *command, cwd=folder)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr.strip(), f"执行目录：'{label}'")
         before = checkpoint.read_bytes()
+        self.assertEqual([r.get("cwd") for r in json.loads(before)["records"]], [None, ".", *labels])
         result = self.relay("resume", cwd=pkg)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("执行目录：.（旧版固定在仓库根目录执行）", result.stdout)
-        self.assertIn("执行目录：.（仓库根目录）", result.stdout)
-        self.assertNotIn("执行目录：viewer", result.stdout)
+        for label in labels:
+            self.assertIn(f"执行目录：{label}；", result.stdout)
+            self.assertIn(f"执行目录：'{label}'；", result.stdout)
+        self.assertNotIn("执行目录：'viewer'", result.stdout)
         self.assertEqual(checkpoint.read_bytes(), before)
-        self.assertEqual(runs.read_text(), "xx")
+        self.assertEqual(runs.read_text(), "xxxx")
+
+    def test_gbk_pipe_escapes_only_unencodable_cwd_characters_and_keeps_history(self):
+        folder = self.root / "项目 🧪"
+        folder.mkdir()
+        self.save()
+        self.env["PYTHONIOENCODING"] = "gbk"
+        command = [sys.executable, "-B", "-c", "pass"]
+        result = self.relay("record", "--here", "--", *command, cwd=folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        escaped = r"执行目录：'项目 \U0001f9ea'"
+        self.assertIn(escaped, result.stderr)
+        later = self.relay("record", "--", *command)
+        self.assertEqual(later.returncode, 0, later.stderr)
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        before = checkpoint.read_bytes()
+        self.assertIn(folder.name.encode("utf-8"), before)
+        self.assertEqual([r["cwd"] for r in json.loads(before)["records"]], [folder.name, "."])
+        result = self.relay("resume")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(escaped, result.stdout)
+        self.assertIn("执行目录：.（仓库根目录）", result.stdout)
+        self.env["PYTHONIOENCODING"] = "utf-8"
+        self.assertIn("执行目录：'项目 🧪'", self.relay("resume", cwd=folder).stdout)
+        self.assertEqual(checkpoint.read_bytes(), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux C locale with ASCII filesystem encoding")
+    def test_here_rejects_unwritable_cwd_before_launch(self):
+        folder = self.root / "中文"
+        folder.mkdir()
+        self.save()
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        runs = checkpoint.parent / "runs"
+        command = [sys.executable, "-B", "-c", "import sys; open(sys.argv[1], 'a').write('x')", str(runs)]
+        self.env.update(LC_ALL="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0")
+        default = self.relay("record", "--", *command, cwd=folder)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        before = checkpoint.read_bytes()
+        result = self.relay("record", "--here", "--", *command, cwd=folder)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("执行目录无法以 UTF-8 写入", result.stderr)
+        self.assertEqual(runs.read_text(), "x")
+        self.assertEqual(checkpoint.read_bytes(), before)
 
     def test_here_rejects_path_argument_and_caller_outside_work_tree(self):
         self.save()
@@ -156,6 +212,95 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertIn("--here 只能在当前 Git 仓库内使用", result.stderr)
         self.assertFalse(marker.exists())
         self.assertEqual(checkpoint.read_bytes(), before)
+
+    def assert_move_rejected(self, caller, move, *, at_launch=False):
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        before = checkpoint.read_bytes()
+        command = [sys.executable, "-B", "-c", "from pathlib import Path; Path('ran').touch()"]
+        real_snapshot, real_run = cli.snapshot, subprocess.run
+        launches = []
+
+        def snapshot(root):
+            result = real_snapshot(root)
+            if not at_launch and not launches:
+                move()
+            return result
+
+        def run(argv, **kwargs):
+            if argv == command:
+                launches.append(argv)
+                if at_launch:
+                    move()
+            return real_run(argv, **kwargs)
+
+        previous = Path.cwd()
+        errors = io.StringIO()
+        try:
+            os.chdir(caller)
+            with patch.object(cli, "snapshot", snapshot), patch.object(subprocess, "run", run), redirect_stderr(errors):
+                code = cli.main(["record", "--here", "--", *command])
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 2, errors.getvalue())
+        self.assertIn("命令已执行（退出码 0）" if at_launch else "未启动命令", errors.getvalue())
+        self.assertEqual(launches, [command] if at_launch else [])
+        self.assertEqual(checkpoint.read_bytes(), before)
+
+    def test_here_checks_both_directory_identities_even_when_names_match(self):
+        job = self.root / "job"
+        job.mkdir()
+        self.save()
+        with tempfile.TemporaryDirectory() as backup:
+            def replace_caller():
+                os.chdir(backup)
+                job.rename(Path(backup) / "old-job")
+                job.mkdir()
+                os.chdir(job)
+
+            def replace_root():
+                os.chdir(backup)
+                old = self.root.rename(Path(backup) / "old-root")
+                self.root.mkdir()
+                for entry in list(old.iterdir()):
+                    entry.rename(self.root / entry.name)
+                os.chdir(job)
+
+            self.assert_move_rejected(job, replace_caller)
+            self.assert_move_rejected(job, replace_root)
+
+    @unittest.skipUnless(os.name == "posix", "Rename the process working directory")
+    def test_here_resolves_internal_alias_and_never_reenters_swapped_path(self):
+        job = self.root / "pkg" / "job"
+        job.mkdir(parents=True)
+        alias = self.root / "alias"
+        alias.symlink_to(job, target_is_directory=True)
+        self.save()
+        result = self.relay("record", "--here", "--", sys.executable, "-B", "-c",
+                            "from pathlib import Path; print(Path.cwd())", cwd=alias)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(result.stdout.splitlines()[0]), job.resolve())
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        self.assertEqual(json.loads(checkpoint.read_bytes())["records"][0]["cwd"], "pkg/job")
+        old = job.with_name("old")
+        with tempfile.TemporaryDirectory() as outside:
+            moved = Path(outside) / "moved"
+            self.assert_move_rejected(alias, lambda: job.rename(moved))
+            self.assertFalse((moved / "ran").exists())
+            moved.rename(job)
+
+            def swap():
+                job.rename(old)
+                job.symlink_to(outside, target_is_directory=True)
+
+            self.assert_move_rejected(alias, swap)
+            self.assertFalse((old / "ran").exists())
+            self.assertFalse((Path(outside) / "ran").exists())
+            job.unlink()
+            old.rename(job)
+            # After the final check, inheritance still keeps the child in the original directory.
+            self.assert_move_rejected(alias, swap, at_launch=True)
+            self.assertTrue((old / "ran").exists())
+            self.assertFalse((Path(outside) / "ran").exists())
 
     def test_staged_change_detected_and_save_preserves_existing_records(self):
         self.save()

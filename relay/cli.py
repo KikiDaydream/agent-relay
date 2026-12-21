@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 VERSION = 1
 DIR = ".agent-relay"
@@ -151,35 +152,83 @@ def save(root: Path, args) -> int:
     return 0
 
 
-def display_cwd(cwd: str | None) -> str:
+def display_cwd(cwd: str | None, stream=None) -> str:
     if cwd is None:
         return ".（旧版固定在仓库根目录执行）"
     if cwd == ".":
         return ".（仓库根目录）"
-    # A directory name can contain line breaks or terminal control characters.
-    return cwd if isinstance(cwd, str) and cwd.isprintable() else repr(cwd)
+    # Quote every subdirectory, including names identical to the labels above.
+    label = repr(cwd)
+    encoding = getattr(stream, "encoding", None)
+    return label.encode(encoding, "backslashreplace").decode(encoding) if encoding else label
+
+
+class _HereLocation(NamedTuple):
+    root: str
+    root_id: tuple[int, int]
+    caller_id: tuple[int, int]
+    relative: str
+
+
+def _directory_id(path: Path) -> tuple[int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+
+def _here_location(root: Path) -> _HereLocation:
+    # Check the process's actual working directory against its resolved name.
+    caller_id = _directory_id(Path("."))
+    real_root = root.resolve(strict=True)
+    caller = Path.cwd().resolve(strict=True)
+    try:
+        relative = caller.relative_to(real_root)
+    except ValueError as exc:
+        raise RelayError("--here 只能在当前 Git 仓库内使用。") from exc
+    if _directory_id(real_root / relative) != caller_id:
+        raise RelayError("--here 无法确认当前目录的实际位置。")
+    path = relative.as_posix()
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RelayError("--here 执行目录无法以 UTF-8 写入交接记录，未启动命令。") from exc
+    return _HereLocation(str(real_root), _directory_id(real_root), caller_id, path)
+
+
+def _check_here(root: Path, expected: _HereLocation | None, exit_code: int | None = None) -> None:
+    if expected is None:
+        return
+    try:
+        if _here_location(root) == expected:
+            return
+    except (OSError, RelayError, RuntimeError):
+        # A removed directory or a symlink loop also invalidates the check.
+        pass
+    if exit_code is None:
+        raise RelayError("--here 当前目录或仓库根目录已变化，未启动命令。")
+    raise RelayError(f"命令已执行（退出码 {exit_code}），但当前目录或仓库根目录已变化，未记录结果。")
 
 
 def record(root: Path, args) -> int:
+    here = _here_location(root) if getattr(args, "here", False) else None
     data = load(root)
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
         raise RelayError("请提供命令，例如 relay record -- python check.py。")
-    caller = Path.cwd().resolve()
-    cwd = caller if getattr(args, "here", False) else root
-    try:
-        relative_cwd = cwd.relative_to(root).as_posix()
-    except ValueError as exc:
-        raise RelayError("--here 只能在当前 Git 仓库内使用。") from exc
+    relative_cwd = here.relative if here else "."
+    show_cwd = relative_cwd != "." if here else not Path(".").samefile(root)
     before = snapshot(root)
-    if caller != root:
-        print(f"执行目录：{display_cwd(relative_cwd)}", file=sys.stderr, flush=True)
+    _check_here(root, here)
+    if show_cwd:
+        print(f"执行目录：{display_cwd(relative_cwd, sys.stderr)}", file=sys.stderr, flush=True)
     start = time.monotonic()
     try:
-        proc = subprocess.run(command, cwd=cwd, check=False)
+        # Inherit the verified directory. Its old pathname may have been reused.
+        proc = subprocess.run(command, cwd=None if here else root, check=False)
     except OSError as exc:
         raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
+    _check_here(root, here, proc.returncode)
     after = snapshot(root)
+    _check_here(root, here, proc.returncode)
     entry = {"command": command, "cwd": relative_cwd, "exit_code": proc.returncode, "recorded_at": now(),
              "duration_seconds": round(time.monotonic() - start, 3),
              "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]}
@@ -223,7 +272,7 @@ def resume(root: Path) -> int:
         state = "通过" if rec.get("exit_code") == 0 else "失败"
         freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
         print(f"- {shlex.join(rec['command'])}: {state}（退出码 {rec['exit_code']}；{freshness}；"
-              f"执行目录：{display_cwd(rec.get('cwd'))}；{rec['recorded_at']}）")
+              f"执行目录：{display_cwd(rec.get('cwd'), sys.stdout)}；{rec['recorded_at']}）")
     if not data["records"]:
         print("- 未记录；测试状态未知")
     return 0
