@@ -79,6 +79,69 @@ class PipeEncodingTests(unittest.TestCase):
     def test_utf8_pipe(self):
         self.check_pipe("utf-8")
 
+    def test_narrow_confirmation_pipes_keep_one_execution_and_one_status(self):
+        args = cli.parser().parse_args(["save", "--goal", "任务", "--next", "继续"])
+        with redirect_stdout(io.StringIO()):
+            cli.save(self.root, args)
+        runs = self.path.parent / "runs"
+        command = [sys.executable, "-B", "-c", "import sys; open(sys.argv[1], 'ab').write(b'x'); sys.exit(7)",
+                   str(runs)]
+        history = []
+        for encoding, flags in (("ascii", []), ("cp1252", ["-u"])):
+            env = dict(os.environ, PYTHONPATH=str(PROJECT), PYTHONIOENCODING=encoding + ":strict")
+            env.pop("PYTHONUNBUFFERED", None)
+            argv = [sys.executable, "-B", *flags, "-m", "relay", "record", "--", *command]
+            for broken in (False, True):
+                with self.subTest(encoding=encoding, broken=broken):
+                    if broken:
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        with os.fdopen(writer, "wb") as pipe:
+                            result = subprocess.run(argv, cwd=self.root, env=env, stdout=pipe,
+                                                    stderr=subprocess.PIPE, timeout=30)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                        for detail in ("命令已执行（退出码 7）", "结果已记录"):
+                            self.assertEqual(result.stderr.count(detail.encode(encoding, "backslashreplace")), 1)
+                        self.assertNotIn("未记录".encode(encoding, "backslashreplace"), result.stderr)
+                    else:
+                        result = subprocess.run(argv, cwd=self.root, env=env, capture_output=True, timeout=30)
+                        self.assertEqual((result.returncode, result.stderr), (1, b""))
+                        line = ("已记录退出码 7。" + os.linesep).encode(encoding, "backslashreplace")
+                        self.assertEqual(result.stdout, line)
+                    records = json.loads(self.path.read_bytes())["records"]
+                    self.assertEqual(records[:-1], history)
+                    self.assertEqual((records[-1]["command"], records[-1]["exit_code"]), (command, 7))
+                    self.assertEqual(runs.read_bytes(), b"x" * len(records))
+                    history = records
+
+    def test_embedded_strict_confirmation_and_interrupt_preserve_streams(self):
+        args = cli.parser().parse_args(["save", "--goal", "任务", "--next", "继续"])
+        with redirect_stdout(io.StringIO()):
+            cli.save(self.root, args)
+        before = self.path.read_bytes()
+        interrupt = KeyboardInterrupt()
+        with (io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict") as out,
+              io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") as err,
+              redirect_stdout(out), redirect_stderr(err)):
+            with patch.object(out, "write", wraps=out.write) as write:
+                cli._confirm_record(7)
+                write.assert_called_once()
+            self.assertEqual(out.buffer.getvalue(), ("已记录退出码 7。" + os.linesep).encode("ascii", "backslashreplace"))
+            args = cli.parser().parse_args(["record", "--", "never-started"])
+            with patch.object(cli, "snapshot"), patch.object(subprocess, "Popen", side_effect=interrupt) as launch:
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    cli.record(self.root, args)
+            self.assertIs(caught.exception, interrupt)
+            launch.assert_called_once()
+            err.flush()
+            for detail in ("操作中断", "无法确认命令是否已启动，退出码未知", "未记录结果"):
+                self.assertEqual(err.buffer.getvalue().count(detail.encode("cp1252", "backslashreplace")), 1)
+            self.assertIs(sys.stdout, out)
+            self.assertIs(sys.stderr, err)
+            self.assertEqual((out.errors, err.errors), ("strict", "strict"))
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_embedded_save_writes_once_and_preserves_streams(self):
         args = cli.parser().parse_args(["save", "--goal", "任务", "--next", "复核"])
         with io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict") as out:

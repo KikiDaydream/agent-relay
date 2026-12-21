@@ -695,6 +695,54 @@ class BrowserUITests(RelayTestCase):
         self.assertEqual(self.get_form()["goal"], "B")
         self.assertEqual(cli.load(self.root)["records"], [])
 
+    def test_here_nested_save_conflict_reports_once_and_web_retry_preserves_history(self):
+        folder = self.root / "pkg"
+        folder.mkdir()
+        self.relay("save", "--goal", "原任务", "--next", "待办", "--done", "完成一项")
+        self.relay("record", "--", sys.executable, "-B", "-c", "raise SystemExit(6)", expected=1)
+        path = cli.path_for(self.root)
+        history = json.loads(path.read_bytes())["records"]
+        self.assertEqual([entry["exit_code"] for entry in history], [6])
+        draft = dict(self.get_form(), goal="旧草稿")
+        # Capture the nested writer's exact bytes before returning control to record.
+        saved = path.parent / "nested-save"
+        command = ("from pathlib import Path; import sys; from relay.cli import main; "
+                   "open('runs', 'ab').write(b'x'); "
+                   "status = main(['save', '--next', '子目录另存']); "
+                   "Path(sys.argv[2]).write_bytes(Path(sys.argv[1]).read_bytes()); "
+                   "raise SystemExit(7 if status == 0 else 9)")
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONIOENCODING="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "relay", "record", "--here", "--",
+             sys.executable, "-B", "-c", command, str(path), str(saved)],
+            cwd=folder, env=env, capture_output=True, text=True, encoding="utf-8", timeout=PROCESS_TIMEOUT)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout.count("交接已保存"), 1)
+        self.assertNotIn("已记录退出码", result.stdout)
+        self.assertEqual(len(result.stderr.splitlines()), 2, result.stderr)
+        for detail in ("执行目录：'pkg'", "命令已执行", "退出码 7", "未记录结果", "执行期间交接记录"):
+            self.assertEqual(result.stderr.count(detail), 1, result.stderr)
+        self.assertNotIn("结果已记录", result.stderr)
+        self.assertEqual((folder / "runs").read_bytes(), b"x")
+        self.assertFalse((self.root / "runs").exists())
+        winner = saved.read_bytes()
+        self.assertEqual(path.read_bytes(), winner)
+        self.assertEqual(json.loads(winner)["records"], history)
+        status, page = self.post(draft)
+        self.assertEqual(status, 409)
+        self.assertEqual(self.form(page)["goal"], "旧草稿")
+        self.assertIn("子目录另存", page)
+        self.assertEqual(path.read_bytes(), winner)
+        fresh = self.get_form()
+        self.assertEqual(fresh["revision"], hashlib.sha256(winner).hexdigest())
+        self.assertEqual((fresh["goal"], fresh["next"]), ("原任务", "子目录另存"))
+        self.assertEqual(self.post(dict(fresh, goal="核对后更新"))[0], 303)
+        data = json.loads(path.read_bytes())
+        self.assertEqual((data["goal"], data["next_action"]), ("核对后更新", "子目录另存"))
+        self.assertEqual(data["done_claims"], ["完成一项"])
+        self.assertEqual(data["records"], history)
+        self.assertEqual((folder / "runs").read_bytes(), b"x")
+
     def test_record_reports_replace_failure_without_repeating_command(self):
         self.relay("save", "--goal", "A", "--next", "继续")
         checkpoint = cli.path_for(self.root)
