@@ -1291,6 +1291,43 @@ sys.exit(rc)
         del record["duration_seconds"]
         self.check_data(data, "ok")
 
+    def test_doctor_and_resume_agree_on_isolated_record_surrogates(self):
+        self.save()
+        path = cli.path_for(self.root)
+        data = json.loads(path.read_bytes())
+        command = [sys.executable, "-B", "-c", "open('ran', 'w').close()", "参数🚀"]
+        valid = {"command": command, "recorded_at": "时间🌏", "exit_code": 0,
+                 "fingerprint": data["snapshot"]["fingerprint"], "changed_during_run": False}
+        cases = [("valid", "", valid)]
+        for ch in ("\ud800", "\udc80"):
+            cases.append(("command", ascii(ch), dict(valid, command=[*command[:-1], "bad" + ch])))
+            cases.append(("recorded_at", ascii(ch), dict(valid, recorded_at="bad" + ch)))
+        for field, code, entry in cases:
+            with self.subTest(field=field, code=code):
+                path.write_bytes(json.dumps(dict(data, records=[entry]), ensure_ascii=True).encode("ascii"))
+                before = path.read_bytes(), path.stat().st_mtime_ns
+                result = self.relay("resume", "--json")
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+                if field == "valid":
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    record, = json.loads(result.stdout)["records"]
+                    self.assertEqual(record["command"], command)
+                    self.assertEqual(record["recorded_at"], valid["recorded_at"])
+                else:
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertIn("第 1 条命令记录", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                self.assert_doctor("ok" if field == "valid" else "error")
+        path.write_bytes(json.dumps(dict(data, records=[entry for _, _, entry in cases])).encode("ascii"))
+        for view in self.views():
+            self.assertIn("参数🚀", view)
+            self.assertIn("时间🌏", view)
+            self.assertEqual(view.count("对应当前快照"), 1)
+            for number, (field, _, _) in enumerate(cases[1:], start=2):
+                reason = "参数" if field == "command" else "时间"
+                self.assertIn(f"第 {number} 条命令记录的{reason}无效", view)
+        self.assertFalse((self.root / "ran").exists())
+
     def test_doctor_checks_optional_handoff_fields(self):
         self.save()
         data = json.loads((self.root / ".agent-relay" / "checkpoint.json").read_bytes())
