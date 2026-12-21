@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import os
@@ -214,6 +214,14 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
     return 0
 
 
+def _command_status(proc: subprocess.Popen | None) -> str:
+    if proc is None:
+        return "无法确认命令是否已启动，退出码未知"
+    if proc.returncode is None:
+        return "命令已启动，可能仍在运行，退出码未知"
+    return f"命令已执行（退出码 {proc.returncode}）"
+
+
 def record(root: Path, args) -> int:
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
@@ -229,11 +237,20 @@ def record(root: Path, args) -> int:
     # The command itself may use Relay, so hold no lock across either snapshot or execution.
     before = snapshot(root)
     start = time.monotonic()
+    proc = None
+    recorded: bool | None = False
     try:
-        proc = subprocess.run(command, cwd=root, check=False)
-    except OSError as exc:
-        raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
-    try:
+        # Keep the handle so an interrupted wait can report what we actually observed.
+        proc = subprocess.Popen(command, cwd=root)
+        with proc:
+            try:
+                proc.wait()
+            except BaseException:
+                # Match subprocess.run's cleanup without masking the original interrupt.
+                if proc.returncode is None:
+                    with suppress(OSError):
+                        proc.kill()
+                raise
         after = snapshot(root)
         entry = {"command": command, "exit_code": proc.returncode, "recorded_at": now(),
                  "duration_seconds": round(time.monotonic() - start, 3),
@@ -242,10 +259,25 @@ def record(root: Path, args) -> int:
             if revision != expected_revision:
                 raise StaleCheckpoint("执行期间交接记录被其他进程修改，未覆盖，请重新核对。")
             data["records"].append(entry)
+            # An interrupt inside the writer can fall on either side of os.replace.
+            recorded = None
             _write_checkpoint(root, data)
+            recorded = True
+        print(f"已记录退出码 {proc.returncode}。", flush=True)
+    except KeyboardInterrupt:
+        if recorded is None:
+            state = "无法确认结果是否已写入"
+        else:
+            state = "结果已记录" if recorded else "未记录结果"
+        with suppress(OSError, ValueError):
+            print(f"relay: 操作中断。{_command_status(proc)}，{state}。请先核对命令影响和交接记录。", file=sys.stderr)
+        raise
     except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
-        raise RelayError(f"命令已执行（退出码 {proc.returncode}），但未记录结果：{exc}") from exc
-    print(f"已记录退出码 {proc.returncode}。", flush=True)
+        if proc is None:
+            raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
+        if recorded:
+            raise RelayError(f"{_command_status(proc)}，结果已记录，但后续操作失败：{exc}") from exc
+        raise RelayError(f"{_command_status(proc)}，但未记录结果：{exc}") from exc
     return 0 if proc.returncode == 0 else 1
 
 
