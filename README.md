@@ -18,6 +18,10 @@ relay record -- python -m unittest
 relay resume
 ```
 
+运行 `relay doctor` 可只读检查 Git 仓库和本地交接记录。首次使用时，还没有记录（`not_created`）属正常情况。路径被占用、记录损坏或 Git 不可用时，诊断会报告错误并以退出码 1 结束。工作区发生变化或已记录的命令返回非零退出码，都不会让格式正确的记录被判为损坏。诊断通过不代表测试通过。
+
+`relay doctor --json` 输出一个 JSON 对象。即使当前目录不在仓库中或找不到 Git，也会返回 `healthy: false`，此时 `repository` 为 `null`，`git` 检查为 `error`，`checkpoint` 检查为 `skipped`。如果已定位到仓库但尚无提交，Git 检查会报错，交接记录仍会单独检查。
+
 ### 本地网页界面
 
 在需要交接的 Git 仓库中运行：

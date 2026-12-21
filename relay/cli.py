@@ -51,6 +51,11 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def snapshot_fingerprint(state: dict) -> str:
+    core = {key: state[key] for key in ("branch", "head", "index", "files")}
+    return sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
+
+
 def snapshot(root: Path) -> dict:
     # Git supplies names: ignored files are deliberately excluded. Relay's own
     # files are excluded even if somebody later stages them.
@@ -82,7 +87,7 @@ def snapshot(root: Path) -> dict:
         raise RelayError("仓库没有可用的 HEAD 提交，先创建初始提交再使用。")
     branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).decode("utf-8", "replace").strip() or "(detached)"
     core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": sha(b"\0".join(index_records)), "files": paths}
-    core["fingerprint"] = sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
+    core["fingerprint"] = snapshot_fingerprint(core)
     return core
 
 
@@ -195,6 +200,8 @@ def parser() -> argparse.ArgumentParser:
     ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
     ui.add_argument("--port", type=int, default=0, help="本地端口，默认自动选择")
     ui.add_argument("--no-browser", action="store_true", help="只打印地址，不自动打开浏览器")
+    doctor_parser = sub.add_parser("doctor", help="检查当前仓库和交接记录是否可用")
+    doctor_parser.add_argument("--json", action="store_true", help="输出结构化检查结果")
     return p
 
 
@@ -315,6 +322,9 @@ def resume(root: Path, as_json: bool = False) -> int:
 def main(argv=None) -> int:
     try:
         args = parser().parse_args(argv)
+        if args.action == "doctor":
+            from .doctor import doctor
+            return doctor(as_json=args.json)
         root = repo_root()
         if args.action == "save":
             return save(root, args)
