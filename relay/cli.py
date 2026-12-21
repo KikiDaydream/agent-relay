@@ -333,7 +333,12 @@ def _locked_checkpoint(root: Path, *, read_only: bool = False):
             else:
                 fcntl.flock(fd, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
             yield _read_checkpoint(root)
-        finally:
+        except BaseException:
+            # A close error must not hide an interrupt on either side of os.replace.
+            with suppress(OSError):
+                os.close(fd)
+            raise
+        else:
             os.close(fd)
 
 
