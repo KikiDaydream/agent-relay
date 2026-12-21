@@ -42,6 +42,24 @@ relay ui
 
 记录保存在目标仓库的 `.agent-relay/checkpoint.json`。这里包含任务文字、文件路径和命令参数；请按需将 `.agent-relay/` 加入目标仓库的 `.gitignore` 或本地 Git 排除配置。工具不会自动修改这些文件。
 
+### 多个客户端编辑同一份交接
+
+先用 `relay read` 读取一份供编辑的 JSON 快照。一次读取同时返回 `revision` 和 `self_reported`，后者包含 `goal`、`next_action`、`done`、`blockers` 四项自述。保存时带上**这次读取**的版本。已有交接时，可以在 PowerShell 中先查看内容，再提交修改。
+
+```powershell
+$draft = relay read | ConvertFrom-Json
+$draft.self_reported
+relay save --if-revision "$($draft.revision)" --next "核对回归结果"
+```
+
+没有交接记录时，`read` 输出 `{"revision":"missing","self_reported":null}`，不创建目录或锁文件。此时可用 `relay save --if-revision missing --goal "修复缓存错误" --next "检查测试"` 创建，其他人若已先创建则保存冲突。
+
+- `--if-revision` 只能传一次。已有记录的版本是交接文件原始字节的 SHA-256（64 位小写十六进制）。网页保存、其他客户端保存或追加命令记录都可能改变版本。单独修改工作区文件不会改变它。
+- 保存会在写锁内核对版本。版本不符时退出 **3**，保留现有文件。请重新 `read`，核对并合并新内容后再提交。省略条件时仍按原规则更新指定字段。
+- 参数错误时退出 **2**。`read` 遇到记录无法读取或编辑字段损坏时也退出 **2**，只向标准错误报告，不输出 JSON。
+
+`read` 不扫描工作区，也不输出命令历史。请用 `resume` 查看 Git 变化和命令证据。在支持 `resume --json` 的版本中，该选项同样用于核查。请勿把另一次调用的内容与 `read` 的版本拼在一起保存。
+
 ## 当前边界
 
 - 只比较 Git 已跟踪文件和未忽略的未跟踪文件的内容、文件类型、分支、提交及暂存区；忽略文件不纳入比较。大文件需要完整读取，可能耗时。

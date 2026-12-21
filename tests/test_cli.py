@@ -1,3 +1,5 @@
+import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -6,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -38,6 +41,123 @@ class RelayIntegrationTests(unittest.TestCase):
     def save(self):
         p = self.relay("save", "--goal", "完成任务", "--next", "修复失败", "--done", "已修改代码", "--blocker", "测试失败")
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    def read_for_edit(self):
+        result = self.relay("read")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout, parse_constant=self.fail)
+
+    def test_two_clients_cannot_overwrite_a_newer_save_with_an_old_revision(self):
+        self.save()
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        first, second = self.read_for_edit(), self.read_for_edit()
+        self.assertEqual(first, second)
+        self.assertEqual(first["revision"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(first["self_reported"], {"goal": "完成任务", "next_action": "修复失败",
+                                                  "done": ["已修改代码"], "blockers": ["测试失败"]})
+        saved = self.relay("save", "--if-revision", first["revision"], "--goal", "新目标")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        winner = path.read_bytes()
+        rejected = self.relay("save", "--if-revision", second["revision"], "--goal", "旧草稿")
+        self.assertEqual(rejected.returncode, 3, rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+        self.assertIn("relay read", rejected.stderr)
+        self.assertEqual(path.read_bytes(), winner)
+        current = self.read_for_edit()
+        self.assertEqual(current["self_reported"]["goal"], "新目标")
+        retry = self.relay("save", "--if-revision", current["revision"], "--next", "复查")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        expected = dict(first["self_reported"], goal="新目标", next_action="复查")
+        self.assertEqual(self.read_for_edit()["self_reported"], expected)
+
+    def test_missing_revision_only_creates_once_and_deleted_record_conflicts(self):
+        folder = self.root / ".agent-relay"
+        path = folder / "checkpoint.json"
+        self.assertEqual(self.read_for_edit(), {"revision": "missing", "self_reported": None})
+        self.assertEqual(self.relay("save", "--if-revision", "missing", "--goal", "A").returncode, 2)
+        self.assertFalse(folder.exists())
+        args = ("save", "--if-revision", "missing", "--next", "继续", "--goal")
+        self.assertEqual(self.relay(*args, "A").returncode, 0)
+        original = path.read_bytes()
+        self.assertEqual(self.relay(*args, "B").returncode, 3)
+        self.assertEqual(path.read_bytes(), original)
+        revision = self.read_for_edit()["revision"]
+        path.unlink()
+        self.assertEqual(self.relay("save", "--if-revision", revision, "--next", "复查").returncode, 3)
+        self.assertFalse(path.exists())
+
+    def test_read_uses_one_version_even_when_another_client_saves_before_output(self):
+        from relay import cli
+
+        self.save()
+        path = cli.path_for(self.root)
+        path.with_suffix(".lock").unlink()
+        original = b"  " + path.read_bytes()
+        path.write_bytes(original)
+        load = cli.load_versioned
+
+        def update_after_read(*args, **kwargs):
+            result = load(*args, **kwargs)
+            self.assertFalse(path.with_suffix(".lock").exists())
+            self.assertEqual(self.relay("save", "--goal", "新目标").returncode, 0)
+            return result
+
+        with (
+            patch.object(cli, "load_versioned", side_effect=update_after_read) as read,
+            patch("sys.stdout", new_callable=StringIO) as out,
+        ):
+            self.assertEqual(cli.read(self.root), 0)
+        read.assert_called_once()
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["self_reported"]["goal"], "完成任务")
+        self.assertEqual(result["revision"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(self.read_for_edit()["self_reported"]["goal"], "新目标")
+
+    def test_condition_is_rechecked_under_lock_after_record(self):
+        from relay import cli
+
+        self.save()
+        revision = self.read_for_edit()["revision"]
+        lock = cli._locked_checkpoint
+        path = cli.path_for(self.root)
+        recorded = None
+
+        def record_before_lock(root, *, read_only=False):
+            nonlocal recorded
+            if not read_only and recorded is None:
+                result = self.relay("record", "--", sys.executable, "-c", "raise SystemExit(3)")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                recorded = path.read_bytes()
+            return lock(root, read_only=read_only)
+
+        with (
+            patch.object(cli, "repo_root", return_value=self.root),
+            patch.object(cli, "_locked_checkpoint", record_before_lock),
+            patch("sys.stderr", new_callable=StringIO),
+        ):
+            self.assertEqual(cli.main(["save", "--if-revision", revision, "--goal", "旧草稿"]), 3)
+        self.assertEqual(path.read_bytes(), recorded)
+        self.assertEqual(json.loads(recorded)["records"][0]["exit_code"], 3)
+
+    def test_invalid_revisions_and_damaged_records_produce_no_output_or_write(self):
+        self.save()
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        original = path.read_bytes()
+        token = self.read_for_edit()["revision"]
+        invalid = ([], [""], ["missing\n"], ["A" * 64], ["a" * 63], ["0" * 65], [token, "--if-revision", token])
+        for values in invalid:
+            with self.subTest(values=values):
+                result = self.relay("save", "--goal", "错误", "--if-revision", *values)
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertEqual(path.read_bytes(), original)
+        data = json.loads(original)
+        for raw in (b"not json", json.dumps(dict(data, goal=None)).encode(),
+                    json.dumps(dict(data, blockers=[float("nan")])).encode()):
+            with self.subTest(raw=raw[:80]):
+                path.write_bytes(raw)
+                result = self.relay("read")
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertEqual(path.read_bytes(), raw)
 
     def test_failure_evidence_and_later_untracked_drift(self):
         (self.root / "app.py").write_text("value = 2\n", encoding="utf-8")
@@ -158,4 +278,5 @@ class RelayIntegrationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(PROJECT))
     unittest.main()
