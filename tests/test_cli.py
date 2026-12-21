@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import hashlib
 import io
@@ -9,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -329,6 +331,58 @@ class RelayIntegrationTests(unittest.TestCase):
         result = self.relay("read")
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout, parse_constant=self.fail)
+
+    def test_concurrent_cli_conditional_saves_and_versioned_clear(self):
+        self.save()
+        run = self.relay("record", "--", sys.executable, "-B", "-c", "raise SystemExit(7)")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        path = cli.path_for(self.root)
+        original = json.loads(path.read_bytes())
+        self.assertEqual([r["exit_code"] for r in original["records"]], [7])
+        revision = self.read_for_edit()["revision"]
+        self.assertEqual(revision, hashlib.sha256(path.read_bytes()).hexdigest())
+        start = threading.Barrier(2, timeout=10)
+
+        def edit(goal):
+            start.wait()
+            return subprocess.run(
+                [sys.executable, "-B", "-m", "relay", "save", "--if-revision", revision, "--goal", goal],
+                cwd=self.root, env=dict(self.env, PYTHONIOENCODING="ascii:strict"),
+                capture_output=True, text=True, encoding="ascii", timeout=30)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            clients = {goal: pool.submit(edit, goal) for goal in ("甲", "乙")}
+            results = {goal: job.result(timeout=45) for goal, job in clients.items()}
+        self.assertCountEqual([p.returncode for p in results.values()], [0, 3], results)
+        winner, = [goal for goal, p in results.items() if p.returncode == 0]
+        conflict, = [p for p in results.values() if p.returncode == 3]
+        self.assertIn("checkpoint.json", results[winner].stdout)
+        self.assertEqual(results[winner].stderr, "")
+        self.assertEqual(conflict.stdout, "")
+        self.assertIn("relay read", conflict.stderr)
+        self.assertIn(r"\u672a\u4fdd\u5b58", conflict.stderr)
+        self.assertNotIn("Traceback", conflict.stderr)
+
+        def check_bytes(expected):
+            raw = path.read_bytes()
+            expected = dict(expected, saved_at=json.loads(raw)["saved_at"])
+            self.assertEqual(raw, (json.dumps(expected, indent=2, ensure_ascii=False) + "\n").encode())
+            token = self.read_for_edit()["revision"]
+            self.assertEqual(token, hashlib.sha256(raw).hexdigest())
+            return token
+
+        expected = dict(original, goal=winner)
+        current = check_bytes(expected)
+        self.assertNotEqual(current, revision)
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        stale = self.relay("save", "--if-revision", revision, "--clear-done", "--clear-blockers")
+        self.assertEqual((stale.returncode, stale.stdout), (3, ""))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        for option, field in (("--clear-done", "done_claims"), ("--clear-blockers", "blockers")):
+            result = self.relay("save", option, "--if-revision", current)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected[field] = []
+            current = check_bytes(expected)
 
     def test_two_clients_cannot_overwrite_a_newer_save_with_an_old_revision(self):
         self.save()

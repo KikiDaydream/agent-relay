@@ -280,6 +280,21 @@ class ReadOnlyUITests(RelayTestCase):
             self.assertNotIn(revision, part)
         self.assertEqual(self.checkpoint_state(), before)
 
+    def test_conditional_cli_clear_keeps_read_only_403_and_editable_409(self):
+        self.relay("save", "--goal", "初始", "--next", "继续", "--blocker", "旧阻碍")
+        draft = self.get_form()
+        revision = json.loads(self.relay("read").stdout)["revision"]
+        self.assertEqual(draft["revision"], revision)
+        self.relay("save", "--if-revision", revision, "--clear-blockers")
+        before = self.checkpoint_state()
+        viewer = self.start_server(read_only=True)
+        self.assertEqual(self.post(dict(draft, token=viewer.token), viewer)[0], 403)
+        status, page = self.post(draft)
+        self.assertEqual(status, 409)
+        self.assertEqual(self.form(page)["blocker"], "旧阻碍")
+        self.assertEqual(self.get_form()["blocker"], "")
+        self.assertEqual(self.checkpoint_state(), before)
+
     def test_view_writable_handoff_with_and_without_lock(self):
         saved = {key: f'{key}<script>&"' for key in ui.FIELDS}
         self.assertEqual(self.post({**self.get_form(), **saved})[0], 303)
