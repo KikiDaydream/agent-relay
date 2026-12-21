@@ -585,6 +585,15 @@ def _is_record_text(value: object) -> bool:
     return isinstance(value, str) and not any("\ud800" <= char <= "\udfff" for char in value)
 
 
+def valid_record_command(command: object) -> bool:
+    return (isinstance(command, list) and bool(command) and bool(command[0])
+            and all(_is_record_text(arg) and "\0" not in arg for arg in command))
+
+
+def valid_record_time(value: object) -> bool:
+    return _is_record_text(value) and bool(value.strip())
+
+
 def record_warning(rec: object, number: int) -> str | None:
     """Describe an unusable entry without claiming success or a snapshot match."""
     label = f"第 {number} 条命令记录"
@@ -596,11 +605,9 @@ def record_warning(rec: object, number: int) -> str | None:
     # Older entries may contain only a historical exit code.
     if "command" not in rec or "recorded_at" not in rec:
         return f"{label}不完整（退出码 {code}）。"
-    command = rec["command"]
-    if (not isinstance(command, list) or not command or not command[0]
-            or any(not _is_record_text(arg) or "\0" in arg for arg in command)):
+    if not valid_record_command(rec["command"]):
         return f"{label}的参数无效（原退出码 {code}）。"
-    if not _is_record_text(rec["recorded_at"]) or not rec["recorded_at"].strip():
+    if not valid_record_time(rec["recorded_at"]):
         return f"{label}的时间无效（原退出码 {code}）。"
     changed = rec.get("changed_during_run")
     if changed is not None and not isinstance(changed, bool):

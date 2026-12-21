@@ -9,7 +9,7 @@ import stat
 import sys
 
 from .cli import (DIR, RelayError, load, lock_exists, path_for, print_text, repo_root,
-                  snapshot, snapshot_fingerprint, valid_branch_ref)
+                  snapshot, snapshot_fingerprint, valid_branch_ref, valid_record_command, valid_record_time)
 
 
 def _text(value) -> bool:
@@ -77,12 +77,11 @@ def _validate_checkpoint(data: dict) -> None:
     for number, rec in enumerate(data["records"], start=1):
         if not isinstance(rec, dict):
             raise RelayError(f"第 {number} 条命令记录无效。")
-        command = rec.get("command")
-        if not _strings(command) or not command or not command[0] or any("\0" in arg for arg in command):
+        if not valid_record_command(rec.get("command")):
             raise RelayError(f"第 {number} 条命令参数无效。")
         if type(rec.get("exit_code")) is not int or not isinstance(rec.get("changed_during_run"), bool):
             raise RelayError(f"第 {number} 条命令的退出码或变化标记无效。")
-        if not _sha256(rec.get("fingerprint")) or not _text(rec.get("recorded_at")):
+        if not _sha256(rec.get("fingerprint")) or not valid_record_time(rec.get("recorded_at")):
             raise RelayError(f"第 {number} 条命令的指纹或记录时间无效。")
         duration = rec.get("duration_seconds", 0)
         if type(duration) not in (int, float) or not 0 <= duration < math.inf:
