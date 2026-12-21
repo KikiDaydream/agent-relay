@@ -84,7 +84,7 @@ class BrowserUITests(unittest.TestCase):
         self.assertIn("对应当前快照", page)
         (self.root / "app.py").write_text("print(3)\n", encoding="utf-8")
         _, page = self.request("GET", "/")
-        self.assertIn("可能过期或执行期间文件变化", page)
+        self.assertIn("可能过期，执行前后指纹一致，结束指纹与当前不匹配", page)
 
 
 if __name__ == "__main__":

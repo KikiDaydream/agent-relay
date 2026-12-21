@@ -61,7 +61,40 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         output = self.relay("resume").stdout
         self.assertIn("文件变化：app.py", output)
-        self.assertIn("执行期间文件变化", output)
+        self.assertIn("可能过期，执行前后指纹不同，结束指纹与当前匹配", output)
+
+    def test_two_successful_commands_can_have_different_freshness_facts(self):
+        from relay.ui import render
+
+        self.save()
+        for command in (("git", "diff", "--quiet"), ("git", "checkout", "-q", "--detach", "HEAD")):
+            result = self.relay("record", "--", *command)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        report = json.loads(self.relay("resume", "--json").stdout)
+        self.assertEqual(report["git"]["changed_files"], [])
+        before, during = report["records"]
+        for rec in (before, during):
+            self.assertEqual(rec["exit_code"], 0)
+            self.assertIs(rec["current"], False)
+        self.assertIs(before["changed_during_run"], False)
+        self.assertIs(before["fingerprint_matches"], False)
+        self.assertIs(during["changed_during_run"], True)
+        self.assertIs(during["fingerprint_matches"], True)
+        for view in (self.relay("resume").stdout, render(self.root, "test")):
+            self.assertIn("执行前后指纹一致，结束指纹与当前不匹配", view)
+            self.assertIn("执行前后指纹不同，结束指纹与当前匹配", view)
+            self.assertNotIn("执行期间文件变化", view)
+
+        (self.root / "app.py").write_text("changed later", encoding="utf-8")
+        self.assertEqual(self.relay("save", "--next", "继续").returncode, 0)
+        report = json.loads(self.relay("resume", "--json").stdout)
+        self.assertIs(report["git"]["drifted"], False)
+        self.assertIs(report["records"][1]["changed_during_run"], True)
+        self.assertIs(report["records"][1]["fingerprint_matches"], False)
+        self.assertIs(report["records"][1]["current"], False)
+        for view in (self.relay("resume").stdout, render(self.root, "test")):
+            self.assertIn("执行前后指纹不同，结束指纹与当前不匹配", view)
 
     def test_staged_change_detected_and_save_preserves_existing_records(self):
         self.save()
@@ -98,6 +131,7 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual(data["self_reported"]["goal"], "完成任务")
         self.assertEqual(data["records"][0]["exit_code"], 7)
         self.assertTrue(data["records"][0]["current"])
+        self.assertIs(data["records"][0]["fingerprint_matches"], True)
         self.assertFalse(data["git"]["drifted"])
         (self.root / "新文件.txt").write_text("变化", encoding="utf-8")
         data = json.loads(self.relay("resume", "--json").stdout)
@@ -127,6 +161,7 @@ class RelayIntegrationTests(unittest.TestCase):
                 record = json.loads(result.stdout)["records"][0]
                 self.assertIs(record["current"], current)
                 self.assertIs(record["changed_during_run"], saved.get("changed_during_run"))
+                self.assertIs(record["fingerprint_matches"], True)
                 self.assertEqual(record["exit_code"], 0)
 
                 text = self.relay("resume")
@@ -136,7 +171,42 @@ class RelayIntegrationTests(unittest.TestCase):
                         self.assertIn("退出码 0", output)
                         self.assertEqual("对应当前快照" in output, current)
                         self.assertEqual("可能过期" in output, not current)
+                        if flag in (None, "missing"):
+                            self.assertIn("执行前后是否变化未知，结束指纹与当前匹配", output)
                 self.assertEqual(path.read_text(encoding="utf-8"), checkpoint)
+
+        # Numeric zero is equal to False in Python but is not a boolean marker.
+        saved["changed_during_run"] = 0
+        path.write_text(json.dumps(data), encoding="utf-8")
+        invalid = self.relay("resume", "--json")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(invalid.stdout, "")
+        for output in (self.relay("resume").stdout, render(self.root, "test")):
+            self.assertNotIn("对应当前快照", output)
+
+    def test_missing_or_invalid_fingerprints_are_unknown_without_rewriting_history(self):
+        from relay.ui import render
+
+        self.save()
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(path.read_bytes())
+        rec = {"command": ["git", "diff"], "exit_code": 7, "recorded_at": data["saved_at"],
+               "changed_during_run": False}
+        data["records"] = [rec] + [dict(rec, fingerprint=value) for value in (None, [], "abc", "g" * 64)]
+        checkpoint = json.dumps(data).encode()
+        path.write_bytes(checkpoint)
+
+        records = json.loads(self.relay("resume", "--json").stdout)["records"]
+        self.assertEqual(len(records), len(data["records"]))
+        for record in records:
+            self.assertIsNone(record["fingerprint_matches"])
+            self.assertIs(record["changed_during_run"], False)
+            self.assertIs(record["current"], False)
+            self.assertEqual(record["exit_code"], 7)
+        for view in (self.relay("resume").stdout, render(self.root, "test")):
+            self.assertEqual(view.count("执行前后指纹一致，缺少有效指纹，无法与当前比较"), len(records))
+            self.assertNotIn("对应当前快照", view)
+        self.assertEqual(path.read_bytes(), checkpoint)
 
     def test_resume_json_rejects_invalid_exit_code_and_reports_mutation(self):
         self.save()

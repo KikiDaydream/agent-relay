@@ -11,7 +11,7 @@ import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .cli import RelayError, load, save, snapshot
+from .cli import RelayError, describe_record_freshness, load, save, snapshot
 
 
 def esc(value) -> str:
@@ -49,9 +49,8 @@ def render(root: Path, token: str, message: str = "") -> str:
     history = []
     for rec in reversed(old_records):
         code = rec.get("exit_code")
-        fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         badge = '<span class="pill ok">退出码 0</span>' if code == 0 else f'<span class="pill bad">退出码 {esc(code)}</span>'
-        freshness = '对应当前快照' if fresh else '可能过期或执行期间文件变化'
+        freshness = describe_record_freshness(rec, current)
         history.append(f'<div class="row"><div class="card-head">{badge}<span class="small">{esc(freshness)}</span></div><div class="mono">{esc(shlex.join(rec.get("command", [])))}</div><div class="small">{esc(rec.get("recorded_at", ""))}</div></div>')
     records_html = ''.join(history) or '<p class="empty">还没有命令记录。使用 relay record 执行并记录验证命令。</p>'
     files_html = ''.join(f'<li class="mono">{esc(name)}</li>' for name in changed)
