@@ -151,6 +151,53 @@ class RelayIntegrationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, "")
 
+    def test_checks_keep_latest_failure_without_replaying_or_rewriting(self):
+        self.save()
+        folder = self.root / ".agent-relay"
+        checkpoint = folder / "checkpoint.json"
+        counter = folder / "runs"
+        script = ("from pathlib import Path; import sys; p = Path('.agent-relay/runs'); "
+                  "n = p.write_bytes((p.read_bytes() if p.exists() else b'') + b'x'); "
+                  "sys.exit(0 if n == 1 else 7)")
+        command = [sys.executable, "-B", "-c", script]
+        for code in (0, 1):
+            proc = self.relay("record", "--", *command)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+        before = checkpoint.read_bytes()
+        mtime = checkpoint.stat().st_mtime_ns
+        result = self.relay("checks", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check, = json.loads(result.stdout)["latest_checks"]
+        self.assertEqual((check["command"], check["cwd"], check["exit_code"]), (command, ".", 7))
+        self.assertIs(check["current"], True)
+        text = self.relay("checks")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("退出码 7", text.stdout)
+        self.assertNotIn("退出码 0", text.stdout)
+        history = json.loads(self.relay("resume", "--json").stdout)["records"]
+        self.assertEqual([record["exit_code"] for record in history], [0, 7])
+        self.assertEqual(counter.read_bytes(), b"xx")
+        self.assertEqual(checkpoint.read_bytes(), before)
+        self.assertEqual(checkpoint.stat().st_mtime_ns, mtime)
+
+    def test_checks_empty_history_and_invalid_directory(self):
+        self.save()
+        self.assertIn("测试状态未知", self.relay("checks").stdout)
+        self.assertEqual(json.loads(self.relay("checks", "--json").stdout)["latest_checks"], [])
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(path.read_bytes())
+        record = {"command": ["check"], "exit_code": 0, "recorded_at": data["saved_at"]}
+        data["records"] = [record, dict(record, cwd=None, exit_code=1), dict(record, cwd="pkg")]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        before = path.read_bytes()
+        for options in ((), ("--json",)):
+            result = self.relay("checks", *options)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("第 2 条命令记录", result.stderr)
+            self.assertIn("cwd", result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(path.read_bytes(), before)
+
     @unittest.skipUnless(os.name == "nt", "Windows launcher")
     def test_windows_launcher_works_from_another_repository(self):
         p = subprocess.run(["cmd.exe", "/d", "/c", str(PROJECT / "relay.cmd"), "save", "--goal", "demo", "--next", "continue"],

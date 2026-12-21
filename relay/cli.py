@@ -130,6 +130,8 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
     resume_parser = sub.add_parser("resume", help="显示交接和 Git 状态变化")
     resume_parser.add_argument("--json", action="store_true", help="输出结构化交接数据")
+    checks_parser = sub.add_parser("checks", help="按命令参数和执行目录查看最近一次记录")
+    checks_parser.add_argument("--json", action="store_true", help="输出结构化的最近检查结果")
     ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
     ui.add_argument("--port", type=int, default=0, help="本地端口，默认自动选择")
     ui.add_argument("--no-browser", action="store_true", help="只打印地址，不自动打开浏览器")
@@ -240,6 +242,9 @@ def main(argv=None) -> int:
             return save(root, args)
         if args.action == "record":
             return record(root, args)
+        if args.action == "checks":
+            from .checks import checks
+            return checks(root, as_json=args.json)
         if args.action == "ui":
             from .ui import serve
             return serve(root, args.port, open_browser=not args.no_browser)

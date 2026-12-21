@@ -1,0 +1,80 @@
+"""Read-only view of the most recently appended result per command and directory."""
+
+import json
+from pathlib import Path, PureWindowsPath
+import re
+import sys
+
+from .cli import RelayError, load, snapshot
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and not re.search(r"[\x00\ud800-\udfff]", value)
+
+
+def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
+    label = f"第 {number} 条命令记录"
+    if not isinstance(record, dict):
+        raise RelayError(f"{label}无效，应为对象。")
+    command = record.get("command")
+    if (not isinstance(command, list) or not command or not command[0]
+            or not all(_text(arg) for arg in command)):
+        raise RelayError(f"{label}的命令参数无效。")
+
+    # Only older, root-only writers omitted cwd. Never resolve a historical path.
+    cwd = record.get("cwd", ".")
+    if (not _text(cwd) or "\\" in cwd or PureWindowsPath(cwd).drive
+            or (cwd != "." and any(part in ("", ".", "..") for part in cwd.split("/")))):
+        raise RelayError(f"{label}的执行目录 cwd 无效。")
+    if type(record.get("exit_code")) is not int:
+        raise RelayError(f"{label}的退出码无效。")
+    changed = record.get("changed_during_run")
+    if changed is not None and type(changed) is not bool:
+        raise RelayError(f"{label}的执行期间变化标记无效。")
+    when = record.get("recorded_at")
+    if not _text(when) or not when.strip() or not when.isprintable():
+        raise RelayError(f"{label}的记录时间无效。")
+    return tuple(command), cwd
+
+
+def latest_checks(records: list, current: dict) -> list[dict]:
+    fingerprint = current.get("fingerprint")
+    valid = isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None
+    # Append order survives ties and clock rollback. Validate even superseded
+    # entries, and never search past a failure or stale result for a success.
+    seen = set()
+    result = []
+    for number in range(len(records), 0, -1):
+        record = records[number - 1]
+        key = _record_key(record, number)
+        if key in seen:
+            continue
+        seen.add(key)
+        _, cwd = key
+        # A shared record_freshness(record, current) can supply these two fields
+        # after selection, without affecting which result wins.
+        changed = record.get("changed_during_run")
+        fresh = valid and record.get("fingerprint") == fingerprint and changed is False
+        result.append({"command": record["command"], "cwd": cwd, "exit_code": record["exit_code"],
+                       "recorded_at": record["recorded_at"], "changed_during_run": changed,
+                       "current": fresh})
+    return result
+
+
+def checks(root: Path, as_json: bool) -> int:
+    data = load(root)
+    latest = latest_checks(data["records"], snapshot(root))
+    if as_json:
+        print(json.dumps({"schema_version": 1, "latest_checks": latest}, ensure_ascii=True, allow_nan=False))
+        return 0
+
+    lines = ["最近检查（每组最后一条记录，未重新执行）："]
+    if not latest:
+        lines.append("- 未记录；测试状态未知")
+    for entry in latest:
+        freshness = "对应当前快照" if entry["current"] else "可能过期"
+        lines.append(f"- {entry['command']!r}（执行目录 {entry['cwd']!r}；退出码 {entry['exit_code']}；"
+                     f"{freshness}；{entry['recorded_at']}）")
+    encoding = sys.stdout.encoding or "utf-8"
+    print("\n".join(lines).encode(encoding, "backslashreplace").decode(encoding))
+    return 0
