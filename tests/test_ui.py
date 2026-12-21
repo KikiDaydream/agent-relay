@@ -780,7 +780,7 @@ class BrowserUITests(RelayTestCase):
         self.assertIn("对应当前快照", page)
         (self.root / "app.py").write_text("print(3)\n", encoding="utf-8")
         _, page = self.request("GET", "/")
-        self.assertIn("可能过期或执行期间文件变化", page)
+        self.assertIn("可能过期，执行前后指纹一致，结束指纹与当前不匹配", page)
 
     def test_shows_recorded_failure_and_when_it_becomes_stale_in_process(self):
         save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
@@ -791,7 +791,7 @@ class BrowserUITests(RelayTestCase):
         self.assertIn("对应当前快照", page)
         (self.root / "app.py").write_text("print(3)\n", encoding="utf-8")
         _, page = self.request("GET", "/")
-        self.assertIn("可能过期或执行期间文件变化", page)
+        self.assertIn("可能过期，执行前后指纹一致，结束指纹与当前不匹配", page)
 
     def test_staging_empty_intent_to_add_changes_snapshot_and_command_badge(self):
         (self.root / "empty.txt").touch()

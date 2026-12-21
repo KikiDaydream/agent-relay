@@ -550,6 +550,29 @@ def record(root: Path, args) -> int:
     return 0 if proc.returncode == 0 else 1
 
 
+def record_freshness(rec: dict, current: dict) -> dict:
+    """Compare the command's end fingerprint independently of the last save and exit code."""
+    changed = rec.get("changed_during_run")
+    if type(changed) is not bool:
+        changed = None
+    recorded, live = rec.get("fingerprint"), current.get("fingerprint")
+    matches = None
+    if all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in (recorded, live)):
+        matches = recorded == live
+    return {"current": matches is True and changed is False,
+            "changed_during_run": changed, "fingerprint_matches": matches}
+
+
+def describe_record_freshness(rec: dict, current: dict) -> str:
+    facts = record_freshness(rec, current)
+    status = "对应当前快照" if facts["current"] else "可能过期"
+    during = {False: "执行前后指纹一致", True: "执行前后指纹不同",
+              None: "执行前后是否变化未知"}[facts["changed_during_run"]]
+    after = {True: "结束指纹与当前匹配", False: "结束指纹与当前不匹配",
+             None: "缺少有效指纹，无法与当前比较"}[facts["fingerprint_matches"]]
+    return f"{status}，{during}，{after}"
+
+
 def resume(root: Path, as_json: bool = False) -> int:
     data = load(root)
     current, metadata, changes = _snapshot_changes(root, data["snapshot"])
@@ -559,9 +582,7 @@ def resume(root: Path, as_json: bool = False) -> int:
             if warning := record_warning(rec, number):
                 raise RelayError(warning)
             records.append({"command": rec["command"], "exit_code": rec["exit_code"],
-                            "recorded_at": rec["recorded_at"],
-                            "current": rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False,
-                            "changed_during_run": rec.get("changed_during_run"),
+                            "recorded_at": rec["recorded_at"], **record_freshness(rec, current),
                             **({"cwd": rec["cwd"]} if "cwd" in rec else {})})
         result = {"schema_version": 1, "saved_at": data.get("saved_at"),
                   "self_reported": {"goal": data["goal"], "next_action": data["next_action"],
@@ -589,10 +610,9 @@ def resume(root: Path, as_json: bool = False) -> int:
         if warning := record_warning(rec, number):
             print_text(f"- {warning}")
             continue
-        fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         code = rec.get("exit_code")
         state = "未知" if code is None else ("通过" if code == 0 else "失败")
-        freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
+        freshness = describe_record_freshness(rec, current)
         command = shlex.join(rec.get("command", [])) or "未提供命令"
         print_text(f"- {command}: {state}（退出码 {rec.get('exit_code', '未知')}；{freshness}；"
                    f"执行目录：{display_cwd(rec.get('cwd'), sys.stdout)}；{rec.get('recorded_at', '时间未知')}）")

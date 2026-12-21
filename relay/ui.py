@@ -13,7 +13,8 @@ import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .cli import REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, display_cwd, load_versioned, print_text, record_warning, save
+from .cli import (REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, describe_record_freshness,
+                  display_cwd, load_versioned, print_text, record_warning, save)
 
 FORM_LIMIT = 32768
 REVISION_PREFIX = "&revision="
@@ -101,9 +102,8 @@ def render(root: Path, token: str | None, *, draft: dict | None = None, error: s
             history.append(f'<div class="row"><div class="notice">{esc(warning)}</div></div>')
             continue
         code = rec.get("exit_code", "未知")
-        fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         badge = '<span class="pill ok">退出码 0</span>' if code == 0 else f'<span class="pill bad">退出码 {esc(code)}</span>'
-        freshness = '对应当前快照' if fresh else '可能过期或执行期间文件变化'
+        freshness = describe_record_freshness(rec, current)
         history.append(
             f'<div class="row"><div class="card-head">{badge}<span class="small">{esc(freshness)}</span></div>'
             f'<div class="mono">{esc(shlex.join(rec.get("command", [])))}</div>'
