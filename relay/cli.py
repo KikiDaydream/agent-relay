@@ -199,7 +199,10 @@ def resume(root: Path) -> int:
     for name in changed:
         print(f"- 文件变化：{name}")
     print("\n命令记录（未重新执行）：")
-    for rec in data["records"]:
+    for number, rec in enumerate(data["records"], start=1):
+        if warning := record_warning(rec, number):
+            print(f"- {warning}")
+            continue
         fresh = rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run")
         state = "通过" if rec.get("exit_code") == 0 else "失败"
         freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
@@ -207,6 +210,34 @@ def resume(root: Path) -> int:
     if not data["records"]:
         print("- 未记录；测试状态未知")
     return 0
+
+
+def _is_record_text(value: object) -> bool:
+    # JSON decoding combines valid pairs. Any remaining surrogate is unpaired.
+    return isinstance(value, str) and not any("\ud800" <= char <= "\udfff" for char in value)
+
+
+def record_warning(rec: object, number: int) -> str | None:
+    """Describe an unusable entry without claiming success or a snapshot match."""
+    label = f"第 {number} 条命令记录"
+    if not isinstance(rec, dict):
+        return f"{label}无效，应为对象。"
+    code = rec.get("exit_code")
+    if type(code) is not int:
+        return f"{label}的退出码无效。"
+    # Older entries may contain only a historical exit code.
+    if "command" not in rec or "recorded_at" not in rec:
+        return f"{label}不完整（退出码 {code}）。"
+    command = rec["command"]
+    if (not isinstance(command, list) or not command or not command[0]
+            or any(not _is_record_text(arg) or "\0" in arg for arg in command)):
+        return f"{label}的参数无效（原退出码 {code}）。"
+    if not _is_record_text(rec["recorded_at"]) or not rec["recorded_at"].strip():
+        return f"{label}的时间无效（原退出码 {code}）。"
+    changed = rec.get("changed_during_run")
+    if changed is not None and not isinstance(changed, bool):
+        return f"{label}的变化标记无效（原退出码 {code}）。"
+    return None
 
 
 def main(argv=None) -> int:

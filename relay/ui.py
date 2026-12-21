@@ -11,7 +11,7 @@ import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .cli import RelayError, load, save, snapshot
+from .cli import RelayError, load, record_warning, save, snapshot
 
 
 def esc(value) -> str:
@@ -47,7 +47,10 @@ def render(root: Path, token: str, message: str = "") -> str:
         '<span class="pill warn">工作区已变化</span>' if drift else '<span class="pill ok">快照一致</span>')
     old_records = data.get("records", []) if data else []
     history = []
-    for rec in reversed(old_records):
+    for offset, rec in enumerate(reversed(old_records)):
+        if warning := record_warning(rec, len(old_records) - offset):
+            history.append(f'<div class="row"><div class="notice">{esc(warning)}</div></div>')
+            continue
         code = rec.get("exit_code")
         fresh = rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run")
         badge = '<span class="pill ok">退出码 0</span>' if code == 0 else f'<span class="pill bad">退出码 {esc(code)}</span>'
