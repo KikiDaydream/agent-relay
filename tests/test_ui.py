@@ -1008,6 +1008,53 @@ class BrowserUITests(RelayTestCase):
         self.assertEqual(page.count('class="pill ok">退出码 0'), 1)
         self.assertLess(page.index(">last<"), page.index(">first "))
 
+    def test_mixed_history_keeps_freshness_independent_of_exit_code_and_cwd(self):
+        self.relay("save", "--goal", "任务", "--next", "继续")
+        path = path_for(self.root)
+        data = json.loads(path.read_bytes())
+        command = [sys.executable, "-B", "-c", "open('ran', 'w').close()"]
+        failed = {"command": [*command, "first<failed>"], "exit_code": 7,
+                  "recorded_at": "开始", "fingerprint": data["snapshot"]["fingerprint"],
+                  "changed_during_run": False}
+        passed = dict(failed, command=[*command, "last<passed>"], exit_code=0, cwd="pkg&sub",
+                      changed_during_run=True)
+        data["records"] = [failed, None, dict(failed, changed_during_run=0), passed]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        invalid = self.relay("resume", "--json", expected=2)
+        self.assertEqual(invalid.stdout, "")
+        self.assertIn("第 2 条命令记录无效", invalid.stderr)
+        self.assertNotIn("Traceback", invalid.stderr)
+        text, page = self.views()
+        for view in (text, page):
+            self.assertIn("第 2 条命令记录无效", view)
+            self.assertIn("第 3 条命令记录的变化标记无效", view)
+            self.assertEqual(view.count("对应当前快照，执行前后指纹一致，结束指纹与当前匹配"), 1)
+            self.assertEqual(view.count("可能过期，执行前后指纹不同，结束指纹与当前匹配"), 1)
+            self.assertIn("旧版固定在仓库根目录执行", view)
+        self.assertIn("失败（退出码 7；对应当前快照", text)
+        self.assertIn("通过（退出码 0；可能过期", text)
+        self.assertIn("pkg&amp;sub", page)
+        self.assertNotIn("last<passed>", page)
+        self.assertLess(page.index("last&lt;passed&gt;"), page.index("第 3 条命令记录"))
+        self.assertLess(page.index("第 3 条命令记录"), page.index("第 2 条命令记录"))
+        self.assertLess(page.index("第 2 条命令记录"), page.index("first&lt;failed&gt;"))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+        data["records"] = [failed, passed, dict(passed, cwd=None)]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        old, here, explicit_null = json.loads(self.relay("resume", "--json").stdout)["records"]
+        self.assertNotIn("cwd", old)
+        self.assertEqual(here["cwd"], "pkg&sub")
+        self.assertIsNone(explicit_null["cwd"])
+        for entry, code, current in ((old, 7, True), (here, 0, False), (explicit_null, 0, False)):
+            self.assertEqual(entry["exit_code"], code)
+            self.assertIs(entry["fingerprint_matches"], True)
+            self.assertIs(entry["current"], current)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertFalse((self.root / "ran").exists())
+
     def test_isolated_surrogates_do_not_hide_valid_history(self):
         save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
         path = self.root / ".agent-relay" / "checkpoint.json"
