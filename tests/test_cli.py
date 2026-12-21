@@ -1392,6 +1392,66 @@ sys.exit(rc)
         self.assertEqual((self.root / "runs").read_bytes(), b"x")
         self.assertEqual([r["exit_code"] for r in cli.load(self.root)["records"]], [7])
 
+    def test_lock_close_error_does_not_mask_interrupt_after_real_replace(self):
+        from types import SimpleNamespace
+
+        self.save()
+        path = cli.path_for(self.root)
+        args = cli.parser().parse_args(["record", "--", *COUNTING_COMMAND])
+        interrupt = KeyboardInterrupt("after replace")
+        failure = OSError("simulated lock close failure")
+        live = set()
+        closed = []
+
+        def open_lock(name, *args):
+            self.assertEqual(Path(name), path.with_suffix(".lock"))
+            fd = os.open(name, *args)
+            live.add(fd)
+            return fd
+
+        def close_lock(fd):
+            # The OS may reuse an integer descriptor between lock acquisitions.
+            self.assertIn(fd, live)
+            live.remove(fd)
+            os.close(fd)
+            closed.append(fd)
+            if len(closed) >= 2:
+                raise failure
+
+        def replace_then_interrupt(src, dst):
+            os.replace(src, dst)
+            raise interrupt
+
+        # Scope the probe to Relay's locks, leaving subprocess and tempfile alone.
+        probe = SimpleNamespace(**vars(os))
+        probe.open, probe.close, probe.replace = open_lock, close_lock, replace_then_interrupt
+        errors = io.StringIO()
+        try:
+            with patch.object(cli, "os", probe), redirect_stderr(errors):
+                with self.assertRaises((KeyboardInterrupt, cli.RelayError)) as caught:
+                    cli.record(self.root, args)
+                self.assertEqual(len(closed), 2)
+                self.assertFalse(live)
+                # A close failure with no active exception must still reach the caller.
+                with self.assertRaises(OSError) as normal:
+                    cli.load(self.root)
+                self.assertIs(normal.exception, failure)
+                self.assertEqual(len(closed), 3)
+                self.assertFalse(live)
+        finally:
+            for fd in live:
+                os.close(fd)
+
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        entry, = json.loads(path.read_bytes())["records"]
+        self.assertEqual((entry["command"], entry["exit_code"]), (COUNTING_COMMAND, 7))
+        self.assertIs(caught.exception, interrupt)
+        message = errors.getvalue()
+        self.assertEqual(message.count("命令已执行（退出码 7）"), 1, message)
+        self.assertEqual(message.count("无法确认结果是否已写入"), 1, message)
+        self.assertNotIn("未记录结果", message)
+        self.assertNotIn("结果已记录", message)
+
     def test_failed_temp_cleanup_preserves_replace_interrupt(self):
         self.save()
         checkpoint = cli.path_for(self.root)
