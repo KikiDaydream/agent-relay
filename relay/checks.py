@@ -25,7 +25,7 @@ def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
     # literal POSIX data. Reject rooted and parent forms even with mixed slashes.
     cwd = record.get("cwd", ".")
     if (not _text(cwd) or cwd.startswith(("/", "\\")) or re.match(r"[A-Za-z]:[/\\]", cwd)
-            or re.search(r"(?:^|[/\\])\.\.(?:[/\\]|$)", cwd)
+            or re.search(r"(?:^|[/\\])\.\.(?:[/\\]|\Z)", cwd)
             or (cwd != "." and any(part in ("", ".") for part in cwd.split("/")))):
         raise RelayError(f"{label}的执行目录 cwd 无效。")
     if type(record.get("exit_code")) is not int:

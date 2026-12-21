@@ -51,6 +51,8 @@ relay checks --json
 
 `cwd` 用 `/` 分段。POSIX 目录名可以包含反斜杠或冒号，例如 `a\b`、`a/b` 和 `c:dir` 是三个不同的目录，`a\b/pkg` 有两段。以 `/` 或 `\` 开头的路径（含 UNC）、盘符绝对路径、空段和多余的 `.` 段均无效。为避免越界歧义，检查 `..` 时两种斜杠都算边界，混写的 `pkg/..\outside` 也会被拒绝。
 
+部分合法的 POSIX 名称也可能符合上述 Windows 绝对路径或越界语法，例如单个目录名 `C:\tmp` 或 `pkg\..`。只要有一条记录命中这些保留形式，`checks` 就会拒绝整份结果。目录名末尾的实际换行符（LF）会保留在 JSON 字符串中，文本用 `\n` 显示。
+
 `--json` 输出 `schema_version` 和 `latest_checks` 数组，每项包含 `command`、`cwd`、`recorded_at`、`exit_code`、`changed_during_run` 和 `current`。只有快照指纹有效且一致、执行期间变化标记明确为 `false` 时，`current` 才为 `true`。失败的检查也可以对应当前快照。没有命令记录时数组为空，测试状态未知。
 
 读取成功时 `checks` 自身返回 0，检查结果请看各项的 `exit_code`。若记录损坏，例如显式写入空目录、`null` 或越界路径，命令在标准错误中标明记录序号并返回 2，标准输出留空。

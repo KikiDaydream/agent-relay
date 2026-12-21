@@ -205,6 +205,33 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertIn("第 2 条命令记录", rejected.stderr)
         self.assertEqual(rejected.stdout, "")
 
+    def test_checks_distinguish_final_line_feed_from_parent_component(self):
+        self.save()
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(path.read_bytes())
+        cwd = "pkg/..\n"
+        record = {"command": ["run"], "cwd": cwd, "exit_code": 7, "recorded_at": data["saved_at"]}
+        data["records"] = [record]
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+        result = self.relay("checks", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check, = json.loads(result.stdout)["latest_checks"]
+        self.assertEqual(check["cwd"], cwd)
+        text = self.relay("checks")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertEqual(len(text.stdout.splitlines()), 2)
+        self.assertIn(r"'pkg/..\n'", text.stdout)
+
+        for invalid in ("pkg/..", r"pkg\..", r"pkg/..\n"):
+            with self.subTest(cwd=invalid):
+                record["cwd"] = invalid
+                path.write_text(json.dumps(data), encoding="utf-8")
+                rejected = self.relay("checks", "--json")
+                self.assertEqual(rejected.returncode, 2)
+                self.assertIn("第 1 条命令记录", rejected.stderr)
+                self.assertEqual(rejected.stdout, "")
+
     def test_checks_empty_history_and_invalid_directory(self):
         self.save()
         self.assertIn("测试状态未知", self.relay("checks").stdout)
