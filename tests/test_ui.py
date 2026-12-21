@@ -88,8 +88,8 @@ class RelayTestCase(unittest.TestCase):
         self.git("commit", "-qm", "initial")
         self.server = self.start_server()
 
-    def start_server(self):
-        server = ui.RelayServer(self.root)
+    def start_server(self, **options):
+        server = ui.RelayServer(self.root, **options)
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join, timeout=3)
@@ -165,6 +165,69 @@ class RelayTestCase(unittest.TestCase):
                 yield result
             finally:
                 release.set()
+
+
+class ReadOnlyUITests(RelayTestCase):
+    def test_cli_read_only_is_opt_in(self):
+        for flags, expected in ((["--read-only"], True), ([], False)):
+            with (self.subTest(flags=flags), patch.object(cli, "repo_root", return_value=self.root),
+                  patch.object(ui.webbrowser, "open") as browser,
+                  patch.object(ui.RelayServer, "serve_forever", autospec=True) as run):
+                self.assertEqual(cli.main(["ui", "--no-browser", "--port", "0", *flags]), 0)
+                self.assertIs(run.call_args.args[0].read_only, expected)
+                browser.assert_not_called()
+
+    def checkpoint_state(self):
+        folder = self.root / cli.DIR
+        if not folder.exists():
+            return None
+        return (folder.stat().st_mtime_ns,
+                {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in folder.iterdir()})
+
+    def check_viewer(self):
+        before = self.checkpoint_state()
+        viewer = self.start_server(read_only=True)
+        status, page = self.request("GET", "/", server=viewer)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.checkpoint_state(), before)
+
+        # Use this viewer's own token and the current revision so neither check can reject the save.
+        fields = dict(self.get_form(), token=viewer.token, goal="尝试覆盖", next="继续")
+        origin = f"http://127.0.0.1:{viewer.server_port}"
+        status, denied = self.post(fields, viewer, Origin=origin)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.checkpoint_state(), before)
+        for body in (page, denied):
+            self.assertFalse(viewer.token in body)
+            self.assertIn("只读", body)
+            for fragment in ("<form", "<input", "<textarea", "<script", "/save", 'name="revision"'):
+                self.assertNotIn(fragment, body)
+        return page
+
+    def test_no_handoff_and_default_server_still_editable(self):
+        self.assertIn("尚未保存", self.check_viewer())
+        self.assertFalse((self.root / cli.DIR).exists())
+        fields = dict(self.get_form(), goal="默认可编辑", next="继续")
+        self.assertEqual(self.post(fields)[0], 303)
+        self.assertEqual(self.post(dict(fields, goal="过期"))[0], 409)
+        self.assertEqual(self.get_form()["goal"], "默认可编辑")
+
+    def test_view_writable_handoff_with_and_without_lock(self):
+        saved = {key: f'{key}<script>&"' for key in ui.FIELDS}
+        self.assertEqual(self.post({**self.get_form(), **saved})[0], 303)
+        self.relay("record", "--", sys.executable, "-B", "-c", "import sys; sys.exit(7)", expected=1)
+        (self.root / "app.py").write_text("print(2)\n", encoding="utf-8")
+        lock = self.root / cli.DIR / "checkpoint.lock"
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                if legacy:
+                    lock.unlink()
+                page = self.check_viewer()
+                for value in saved.values():
+                    self.assertIn(escape(value), page)
+                for detail in ("退出码 7", "sys.exit(7)", "可能过期", "工作区已变化", "app.py"):
+                    self.assertIn(detail, page)
+                self.assertEqual(lock.exists(), not legacy)
 
 
 class BrowserUITests(RelayTestCase):
