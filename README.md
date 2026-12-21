@@ -4,7 +4,7 @@ Agent Relay 是一个本地优先的命令行工具，帮助编码 Agent 在工�
 
 ## 使用
 
-需要 Python 3.10+ 和 Git。下载本项目后可安装：
+需要 Python 3.10+ 和支持下述[暂存区快照功能](#暂存区快照与兼容性)的 Git。下载本项目后可安装：
 
 ```bash
 python -m pip install .
@@ -49,7 +49,19 @@ relay ui
 
 `relay resume --json` 输出结构化 JSON，供其他工具读取：`self_reported` 是未经独立验证的任务描述，`git` 包含当前状态和变化，`records` 包含已执行命令的退出码及其 `current` 状态。执行期间的变化标记缺失或未知时，不会将结果认定为当前；退出码无效时命令报错。它同样不会重新执行命令。
 
+`git` 下的 `drifted`、`branch_changed`、`head_changed` 和 `index_changed` 分别表示整体、分支、提交和暂存区的变化。无法确认的项为 `null`。只要有一项确认变化，整体就为 `true`。
+
 记录保存在目标仓库的 `.agent-relay/checkpoint.json`。这里包含任务文字、文件路径和命令参数；请按需将 `.agent-relay/` 加入目标仓库的 `.gitignore` 或本地 Git 排除配置。工具不会自动修改这些文件。
+
+### 暂存区快照与兼容性
+
+即使文件内容都是零字节，`git add -N`（意向添加）和 `git add`（正式暂存）也会产生不同的快照。仅刷新索引中的时间戳不会使记录过期。旧版交接只记录了 stage 摘要，无法区分这两种状态。若旧摘要仍匹配，命令行和网页会提示“旧格式无法确认”。重新保存可建立新的比较基准，历史命令和退出码会保留。要取得对应当前快照的结果，请用 `relay record` 重新执行验证命令。
+
+每次快照通过一次 `git ls-files --cached --others --exclude-standard --stage -t -z --debug` 读取文件清单、各个 stage 和意向添加标志。Git 自行处理关联工作树、分离索引和调用者设置的 `GIT_INDEX_FILE`。读取索引时，Relay 不探测系统临时目录，也不写入索引副本。分支、提交和工作树文件仍分别读取，整个仓库没有加锁。
+
+需要 Git 支持上述选项。[Git 手册](https://git-scm.com/docs/git-ls-files) 说明 `--debug` 输出供人工检查，格式可能改变。Relay 按 NUL 分隔路径，检查每个索引条目的调试字段，仅使用十六进制 `flags` 中的 [`CE_INTENT_TO_ADD` 位](https://github.com/git/git/blob/v2.54.0/read-cache-ll.h#L64)（`0x20000000`）补充 stage 摘要。时间戳、文件大小及其他标志不会写入指纹。
+
+若 Git 拒绝选项或输出格式无法识别，`save`、`record` 和 `resume` 会报错并返回 2，保留原交接。若 `record` 在命令前取快照失败，命令不会启动。若在命令后失败，命令已经执行，但不会追加记录。
 
 ## 当前边界
 
@@ -60,6 +72,10 @@ relay ui
 - `resume` 和网页查看不需要写入锁文件，读取旧版记录时也不会创建锁文件。保存或追加命令记录仍需取得写锁。
 
 ## 测试
+
+测试使用 Python 标准库、真实临时 Git 仓库及本机回环 HTTP 端口。还需要 `git worktree`、`git replace`、分离索引，以及能创建目录联接（Windows）或符号链接的文件系统。测试依赖 `git diff --cached --quiet` 默认隐藏意向条目的行为。显式指定 `--ita-visible-in-index` 时，意向条目的检查结果可以从 0 变为 1。
+
+暂存区快照功能的实测环境为 Windows Python 3.13.14 / Git 2.54.0.windows.1 和 WSL Ubuntu Python 3.12.3 / Git 2.43.0。根据 [Git 2.19 源码](https://github.com/git/git/blob/v2.19.0/builtin/diff.c#L333-L337)，该版已默认在 `git diff --cached` 中隐藏意向条目。未运行旧版二进制，不能据此保证最低兼容版本。
 
 向 `main` 提交或更新 PR，以及推送到 `main` 时，GitHub Actions 会在 Windows 和 Ubuntu 上使用 Python 3.12 运行测试。未发现测试时，检查也会失败。可在仓库根目录执行以下命令复跑。
 

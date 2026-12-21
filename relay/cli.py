@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -34,9 +35,10 @@ class StaleCheckpoint(RelayError):
 
 
 def git(root: Path, *args: str, check: bool = True) -> bytes:
-    p = subprocess.run(["git", "-C", str(root), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
     if check and p.returncode:
-        raise RelayError(p.stderr.decode("utf-8", "replace").strip() or "Git 命令失败")
+        detail = p.stderr.decode("utf-8", "replace").strip()
+        raise RelayError(f"git {' '.join(args)} 失败：{detail}")
     return p.stdout
 
 
@@ -56,12 +58,52 @@ def snapshot_fingerprint(state: dict) -> str:
     return sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
 
 
+# Git's CE_INTENT_TO_ADD bit is the only debug field used in the digest.
+# The debug format is not a stable interface. Match each entire record at
+# the current offset, so unexpected or truncated output fails closed.
+INTENT_TO_ADD = 1 << 29
+INDEX_RECORD = re.compile(
+    rb"\? (?P<other>[^\0]+)\0"
+    rb"|[HSM] (?P<entry>[0-7]{6} (?:[0-9a-f]{40}|[0-9a-f]{64}) [0-3]\t(?P<name>[^\0]+))\0"
+    rb"  ctime: \d+:\d+\n  mtime: \d+:\d+\n"
+    rb"  dev: \d+\tino: \d+\n  uid: \d+\tgid: \d+\n"
+    rb"  size: \d+\tflags: (?P<flags>[0-9a-fA-F]{1,8})\n"
+)
+
+
+def read_index(root: Path) -> tuple[list[str], str, str]:
+    # One Git process supplies names, all stages and intent from the same
+    # index. No copy or temporary-directory probe can leak into git add -A.
+    raw = git(root, "ls-files", "--cached", "--others", "--exclude-standard", "--stage", "-t", "-z", "--debug")
+    names = set()
+    digest = hashlib.sha256(b"index-v2\0")
+    legacy = []
+    excluded = os.fsencode(DIR)
+    offset = 0
+    while offset < len(raw):
+        record = INDEX_RECORD.match(raw, offset)
+        if not record:
+            raise RelayError("无法识别 git ls-files --stage -t -z --debug 的输出格式，无法确认暂存区状态。")
+        offset = record.end()
+        name = record["other"] or record["name"]
+        if name == excluded or name.startswith(excluded + b"/"):
+            continue
+        names.add(os.fsdecode(name))
+        if record["other"] is not None:
+            continue
+        entry = record["entry"]
+        legacy.append(entry)
+        digest.update(b"-" if int(record["flags"], 16) & INTENT_TO_ADD else b"+")
+        digest.update(entry + b"\0")
+    return sorted(names), digest.hexdigest(), sha(b"\0".join(legacy))
+
+
 def snapshot(root: Path) -> dict:
-    # Git supplies names: ignored files are deliberately excluded. Relay's own
-    # files are excluded even if somebody later stages them.
-    raw = git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
-    names = sorted({os.fsdecode(p) for p in raw.split(b"\0") if p})
-    names = [n for n in names if n != DIR and not n.startswith(DIR + "/")]
+    return _snapshot_with_legacy_index(root)[0]
+
+
+def _snapshot_with_legacy_index(root: Path) -> tuple[dict, str]:
+    names, index, legacy_index = read_index(root)
     paths = {}
     for name in names:
         p = root / name
@@ -80,15 +122,61 @@ def snapshot(root: Path) -> dict:
                 paths[name] = {"type": "missing"}
         except OSError as exc:
             raise RelayError(f"无法读取 {name}：{exc}") from exc
-    index_records = [x for x in git(root, "ls-files", "--stage", "-z").split(b"\0") if x]
-    index_records = [x for x in index_records if b"\t" in x and not x.split(b"\t", 1)[1].startswith((DIR + "/").encode())]
     head_proc = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], capture_output=True)
     if head_proc.returncode:
         raise RelayError("仓库没有可用的 HEAD 提交，先创建初始提交再使用。")
     branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).decode("utf-8", "replace").strip() or "(detached)"
-    core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": sha(b"\0".join(index_records)), "files": paths}
+    core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": index, "files": paths}
     core["fingerprint"] = snapshot_fingerprint(core)
-    return core
+    return core, legacy_index
+
+
+def compare_snapshot(root: Path, saved: dict | None) -> tuple[dict, list[str], list[str], bool | None]:
+    """Return the current snapshot, file changes, details and drift (None if unknown)."""
+    current, metadata, changes = _snapshot_changes(root, saved)
+    return current, changes["changed_files"], metadata, changes["drifted"]
+
+
+def _snapshot_changes(root: Path, saved: dict | None) -> tuple[dict, list[str], dict]:
+    """Compute text details and nullable JSON fields from the same index read."""
+    current, legacy_index = _snapshot_with_legacy_index(root)
+    if saved is None:
+        return current, [], {"changed_files": [], "drifted": None}
+
+    metadata = []
+    head_drift = saved["head"] != current["head"] if saved.get("head") else None
+    branch_drift = saved["branch"] != current["branch"] if saved.get("branch") else None
+    if head_drift:
+        metadata.append("提交已变化")
+    if branch_drift:
+        metadata.append("分支已变化")
+    oldfiles, newfiles = saved.get("files"), current["files"]
+    changed = []
+    if isinstance(oldfiles, dict):
+        changed = sorted(n for n in set(oldfiles) | set(newfiles) if oldfiles.get(n) != newfiles.get(n))
+
+    # A stage-only digest can prove a difference, never a match. Keep it out
+    # of the saved snapshot and of the fingerprint used for command evidence.
+    index = saved.get("index")
+    index_drift = None if not index or index == legacy_index else index != current["index"]
+    if index_drift:
+        metadata.append("暂存区已变化")
+    drift = bool(metadata or changed)
+    warning = None
+    if index == legacy_index:
+        warning = "旧格式无法确认暂存区是否变化，请重新保存交接并重新记录验证命令。"
+    elif not index:
+        warning = "缺少暂存区摘要，无法确认暂存区是否变化。"
+    elif not drift and (not isinstance(oldfiles, dict) or not saved.get("head") or not saved.get("branch")
+                        or saved.get("fingerprint") != current["fingerprint"]):
+        warning = "快照信息不完整，无法确认是否变化。"
+    if warning:
+        metadata.append(warning)
+        if not drift:
+            drift = None
+    return current, metadata, {"drifted": drift, "branch_changed": branch_drift,
+                               "head_changed": head_drift, "index_changed": index_drift,
+                               "changed_files": changed}
 
 
 def now() -> str:
@@ -263,10 +351,7 @@ def record(root: Path, args) -> int:
 
 def resume(root: Path, as_json: bool = False) -> int:
     data = load(root)
-    saved = data["snapshot"]
-    current = snapshot(root)
-    oldfiles, newfiles = saved.get("files", {}), current["files"]
-    changed = sorted(n for n in set(oldfiles) | set(newfiles) if oldfiles.get(n) != newfiles.get(n))
+    current, metadata, changes = _snapshot_changes(root, data["snapshot"])
     if as_json:
         records = []
         for rec in data["records"]:
@@ -281,16 +366,12 @@ def resume(root: Path, as_json: bool = False) -> int:
         result = {"schema_version": 1, "saved_at": data.get("saved_at"),
                   "self_reported": {"goal": data["goal"], "next_action": data["next_action"],
                                     "done": data.get("done_claims", []), "blockers": data.get("blockers", [])},
-                  "git": {"branch": current["branch"], "head": current["head"],
-                          "drifted": current["fingerprint"] != saved.get("fingerprint"),
-                          "branch_changed": saved.get("branch") != current["branch"],
-                          "head_changed": saved.get("head") != current["head"],
-                          "index_changed": saved.get("index") != current["index"],
-                          "changed_files": changed}, "records": records}
+                  "git": {"branch": current["branch"], "head": current["head"], **changes},
+                  "records": records}
         print(json.dumps(result, ensure_ascii=True, allow_nan=False))
         return 0
     print("# Agent Relay 交接\n")
-    print(f"目标（自述，未验证）：{data['goal']}\n下一步（自述，未验证）：{data['next_action']}")
+    print(f"目标（自述，未验证）：{data.get('goal', '未提供')}\n下一步（自述，未验证）：{data.get('next_action', '未提供')}")
     for title, key in (("已完成（自述，未验证）", "done_claims"), ("阻碍（自述，未验证）", "blockers")):
         print(f"\n{title}：")
         for value in data.get(key, []):
@@ -298,22 +379,19 @@ def resume(root: Path, as_json: bool = False) -> int:
         if not data.get(key):
             print("- 未提供")
     print(f"\nGit：{current['branch']} @ {current['head'][:12]}")
-    drift = current["fingerprint"] != saved.get("fingerprint")
-    print("相对保存时：" + ("已变化" if drift else "未发现变化"))
-    if saved.get("head") != current["head"]:
-        print("- 提交已变化")
-    if saved.get("branch") != current["branch"]:
-        print("- 分支已变化")
-    if saved.get("index") != current["index"]:
-        print("- 暂存区已变化")
-    for name in changed:
+    print("相对保存时：" + {True: "已变化", False: "未发现变化", None: "无法确认"}[changes["drifted"]])
+    for item in metadata:
+        print(f"- {item}")
+    for name in changes["changed_files"]:
         print(f"- 文件变化：{name}")
     print("\n命令记录（未重新执行）：")
     for rec in data["records"]:
         fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
-        state = "通过" if rec.get("exit_code") == 0 else "失败"
+        code = rec.get("exit_code")
+        state = "未知" if code is None else ("通过" if code == 0 else "失败")
         freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
-        print(f"- {shlex.join(rec['command'])}: {state}（退出码 {rec['exit_code']}；{freshness}；{rec['recorded_at']}）")
+        command = shlex.join(rec.get("command", [])) or "未提供命令"
+        print(f"- {command}: {state}（退出码 {rec.get('exit_code', '未知')}；{freshness}；{rec.get('recorded_at', '时间未知')}）")
     if not data["records"]:
         print("- 未记录；测试状态未知")
     return 0

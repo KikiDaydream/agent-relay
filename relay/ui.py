@@ -14,7 +14,7 @@ import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .cli import RelayError, StaleCheckpoint, load_versioned, save, snapshot
+from .cli import RelayError, StaleCheckpoint, compare_snapshot, load_versioned, save
 
 FORM_LIMIT = 32768
 REVISION_PREFIX = "&revision="
@@ -85,28 +85,20 @@ def editor(token: str, revision: str, fields: dict, *, confirm: bool = False) ->
 
 def render(root: Path, token: str, *, draft: dict | None = None, error: str = "") -> str:
     data, revision = load_versioned(root, required=False)
-    current = snapshot(root)
-    old = data["snapshot"] if data else None
-    changed = sorted(n for n in set((old or {}).get("files", {})) | set(current["files"])
-                     if (old or {}).get("files", {}).get(n) != current["files"].get(n)) if old else []
-    drift = bool(old and old.get("fingerprint") != current["fingerprint"])
+    current, changed, metadata, drift = compare_snapshot(root, data["snapshot"] if data else None)
     status = '<span class="pill neutral">尚未保存</span>' if not data else (
+        '<span class="pill warn">无法确认快照</span>' if drift is None else
         '<span class="pill warn">工作区已变化</span>' if drift else '<span class="pill ok">快照一致</span>')
     old_records = data.get("records", []) if data else []
     history = []
     for rec in reversed(old_records):
-        code = rec.get("exit_code")
+        code = rec.get("exit_code", "未知")
         fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         badge = '<span class="pill ok">退出码 0</span>' if code == 0 else f'<span class="pill bad">退出码 {esc(code)}</span>'
         freshness = '对应当前快照' if fresh else '可能过期或执行期间文件变化'
         history.append(f'<div class="row"><div class="card-head">{badge}<span class="small">{esc(freshness)}</span></div><div class="mono">{esc(shlex.join(rec.get("command", [])))}</div><div class="small">{esc(rec.get("recorded_at", ""))}</div></div>')
     records_html = ''.join(history) or '<p class="empty">还没有命令记录。使用 relay record 执行并记录验证命令。</p>'
     files_html = ''.join(f'<li class="mono">{esc(name)}</li>' for name in changed)
-    metadata = []
-    if old:
-        if old.get("head") != current["head"]: metadata.append("提交已变化")
-        if old.get("branch") != current["branch"]: metadata.append("分支已变化")
-        if old.get("index") != current["index"]: metadata.append("暂存区已变化")
     details = ''.join(f'<li>{esc(item)}</li>' for item in metadata) + files_html
     detail_html = f'<ul class="list">{details}</ul>' if details else '<p class="empty">' + ("保存后可在这里查看变化。" if not data else "没有发现文件、分支或暂存区变化。") + '</p>'
     saved = {"goal": (data or {}).get("goal", ""), "next": (data or {}).get("next_action", ""),
