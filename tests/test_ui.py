@@ -651,8 +651,17 @@ class BrowserUITests(RelayTestCase):
             self.assertIn("可能过期", view)
             self.assertNotIn("对应当前快照", view)
         self.assertEqual(record(self.root, argparse.Namespace(command=check)), 1)
-        # A user-supplied command must still see the replacement tree.
-        self.assertEqual(record(self.root, argparse.Namespace(command=["git", "cat-file", "-e", baseline + ":empty"])), 0)
+        self.assertEqual(self.git("rev-parse", "refs/replace/" + baseline).strip().decode(), tree)
+
+        # Git can serve the empty tree from memory even when replaced.
+        # Use the initial tree (only app.py) to test the user's command.
+        original = self.git("rev-parse", "HEAD^{tree}").strip().decode()
+        self.git("replace", original, tree)
+        probe = ["git", "cat-file", "-e", original + ":empty"]
+        self.assertEqual(subprocess.run(probe, cwd=self.root).returncode, 0)
+        self.assertEqual(record(self.root, argparse.Namespace(command=probe)), 0)
+        self.git("replace", "-d", original)
+        self.assertEqual(subprocess.run(probe, cwd=self.root, capture_output=True).returncode, 128)
         codes = [r["exit_code"] for r in json.loads(path_for(self.root).read_bytes())["records"]]
         self.assertEqual(codes, [0, 1, 0])
 
