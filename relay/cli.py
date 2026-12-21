@@ -451,13 +451,19 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
 
 def display_cwd(cwd: str | None, stream=None) -> str:
     if cwd is None:
-        return ".（旧版固定在仓库根目录执行）"
+        return "未知（记录中的 cwd 为 null）"
     if cwd == ".":
         return ".（仓库根目录）"
     # Quote every subdirectory, including names identical to the labels above.
     label = repr(cwd)
     encoding = getattr(stream, "encoding", None)
     return label.encode(encoding, "backslashreplace").decode(encoding) if encoding else label
+
+
+def display_record_cwd(rec: dict, stream=None) -> str:
+    if "cwd" not in rec:
+        return ".（旧版固定在仓库根目录执行）"
+    return display_cwd(rec["cwd"], stream)
 
 
 class _HereLocation(NamedTuple):
@@ -676,7 +682,7 @@ def resume(root: Path, as_json: bool = False) -> int:
         freshness = describe_record_freshness(rec, current)
         command = shlex.join(rec.get("command", [])) or "未提供命令"
         print_text(f"- {command}: {state}（退出码 {rec.get('exit_code', '未知')}；{freshness}；"
-                   f"执行目录：{display_cwd(rec.get('cwd'), sys.stdout)}；{rec.get('recorded_at', '时间未知')}）")
+                   f"执行目录：{display_record_cwd(rec, sys.stdout)}；{rec.get('recorded_at', '时间未知')}）")
     if not data["records"]:
         print_text("- 未记录；测试状态未知")
     return 0

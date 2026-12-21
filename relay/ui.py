@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from .cli import (REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, describe_record_freshness,
-                  display_cwd, load_versioned, print_text, record_warning, save)
+                  display_record_cwd, load_versioned, print_text, record_warning, save)
 
 FORM_LIMIT = 32768
 REVISION_PREFIX = "&revision="
@@ -107,7 +107,7 @@ def render(root: Path, token: str | None, *, draft: dict | None = None, error: s
         history.append(
             f'<div class="row"><div class="card-head">{badge}<span class="small">{esc(freshness)}</span></div>'
             f'<div class="mono">{esc(shlex.join(rec.get("command", [])))}</div>'
-            f'<div class="mono" style="white-space:pre-wrap">执行目录：{esc(display_cwd(rec.get("cwd")))}</div>'
+            f'<div class="mono" style="white-space:pre-wrap">执行目录：{esc(display_record_cwd(rec))}</div>'
             f'<div class="small">{esc(rec.get("recorded_at", ""))}</div></div>')
     records_html = ''.join(history) or '<p class="empty">还没有命令记录。使用 relay record 执行并记录验证命令。</p>'
     files_html = ''.join(f'<li class="mono">{esc(name)}</li>' for name in changed)
