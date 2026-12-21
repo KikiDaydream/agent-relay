@@ -111,7 +111,7 @@ class RelayIntegrationTests(unittest.TestCase):
         result = self.relay("record", "--here", "--", *command, cwd=folder)
         self.assertEqual(result.returncode, 1, result.stderr)
         output = json.loads(result.stdout.splitlines()[0])
-        self.assertEqual(Path(output[0]), folder.resolve())
+        self.assertTrue(Path(output[0]).samefile(folder), (output[0], folder))
         self.assertEqual(output[1:], command[4:])
         data = json.loads((self.root / ".agent-relay" / "checkpoint.json").read_bytes())
         record, = data["records"]
