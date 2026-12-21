@@ -55,7 +55,9 @@ class LatestChecksTests(unittest.TestCase):
 
     def test_invalid_entries_report_original_position_even_if_superseded(self):
         invalid = {
-            "cwd": [None, "", [], 0, "/outside", r"C:\outside", "C:relative", "..", "pkg/../x",
+            "cwd": [None, "", [], 0, "/outside", r"\outside", r"C:\outside", "c:/outside",
+                    r"\\server\share", "//server/share", r"\\?\C:\dir", "..", "pkg/../x",
+                    r"..\outside", r"pkg\..\x", r"pkg\../x", r"pkg/..\x", r"pkg\..",
                     "pkg/.", "./pkg", "pkg//x", "pkg/", "pkg\0", "\ud800"],
             "command": [None, "run", [], [""], ["run", 1], ["run", "\0"], ["run", "\ud800"]],
             "exit_code": [None, True, False, 0.0, "0", float("inf")],

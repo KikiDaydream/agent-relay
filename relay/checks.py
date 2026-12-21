@@ -1,7 +1,7 @@
 """Read-only view of the most recently appended result per command and directory."""
 
 import json
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import sys
 
@@ -21,10 +21,12 @@ def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
             or not all(_text(arg) for arg in command)):
         raise RelayError(f"{label}的命令参数无效。")
 
-    # Only older, root-only writers omitted cwd. Never resolve a historical path.
+    # Only '/' separates recorded components. A backslash or colon can be
+    # literal POSIX data. Reject rooted and parent forms even with mixed slashes.
     cwd = record.get("cwd", ".")
-    if (not _text(cwd) or "\\" in cwd or PureWindowsPath(cwd).drive
-            or (cwd != "." and any(part in ("", ".", "..") for part in cwd.split("/")))):
+    if (not _text(cwd) or cwd.startswith(("/", "\\")) or re.match(r"[A-Za-z]:[/\\]", cwd)
+            or re.search(r"(?:^|[/\\])\.\.(?:[/\\]|$)", cwd)
+            or (cwd != "." and any(part in ("", ".") for part in cwd.split("/")))):
         raise RelayError(f"{label}的执行目录 cwd 无效。")
     if type(record.get("exit_code")) is not int:
         raise RelayError(f"{label}的退出码无效。")

@@ -180,6 +180,31 @@ class RelayIntegrationTests(unittest.TestCase):
         self.assertEqual(checkpoint.read_bytes(), before)
         self.assertEqual(checkpoint.stat().st_mtime_ns, mtime)
 
+    def test_checks_keep_literal_directory_names_and_argv(self):
+        self.save()
+        path = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(path.read_bytes())
+        command = ["run", "a b", "", r"x\y"]
+        record = {"command": command, "exit_code": 0, "recorded_at": data["saved_at"]}
+        names = [r"a\b", "a/b", "c:dir", "C:dir", r"a\b/pkg", r"a/b\pkg"]
+        data["records"] = [dict(record, cwd=name) for name in names]
+        data["records"].append(dict(record, cwd=r"a\b", exit_code=7))
+        path.write_text(json.dumps(data), encoding="utf-8")
+        result = self.relay("checks", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        latest = json.loads(result.stdout)["latest_checks"]
+        self.assertEqual([item["cwd"] for item in latest], [names[0], *reversed(names[1:])])
+        self.assertEqual([item["exit_code"] for item in latest], [7, 0, 0, 0, 0, 0])
+        self.assertTrue(all(item["command"] == command for item in latest))
+
+        # A malformed older row must not leave partial output from later groups.
+        data["records"][1]["cwd"] = r"pkg/..\outside"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        rejected = self.relay("checks", "--json")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("第 2 条命令记录", rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+
     def test_checks_empty_history_and_invalid_directory(self):
         self.save()
         self.assertIn("测试状态未知", self.relay("checks").stdout)
