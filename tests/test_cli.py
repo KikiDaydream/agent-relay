@@ -1005,6 +1005,48 @@ sys.exit(rc)
         self.assertIn("git diff --cached --quiet: 通过（退出码 0；可能过期", result.stdout)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), data)
 
+    def test_full_branch_ref_with_stage_only_index_preserves_uncertainty(self):
+        # PR 11 recorded the full ref but still hashed the original stage-only output.
+        (self.root / "empty").touch()
+        self.git("add", "-N", "--", "empty")
+        ref = self.git("symbolic-ref", "HEAD").stdout.strip().decode()
+        stage = self.git("ls-files", "--stage", "-z").stdout.rstrip(b"\0")
+        saved = {"branch_ref": ref, "head": self.git("rev-parse", "HEAD").stdout.strip().decode(),
+                 "index": hashlib.sha256(stage).hexdigest(), "files": cli.snapshot(self.root)["files"]}
+        raw = json.dumps(saved, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+        saved["fingerprint"] = hashlib.sha256(raw).hexdigest()
+        saved["branch"] = ref.removeprefix("refs/heads/")
+        path = cli.path_for(self.root)
+        path.parent.mkdir()
+        record = {"command": [sys.executable, "-B", "-c", "open('.agent-relay/ran', 'w').close()"],
+                  "exit_code": 0, "recorded_at": "2026-01-01", "changed_during_run": False,
+                  "fingerprint": saved["fingerprint"]}
+        self.check_data({"schema_version": 1, "goal": "任务", "next_action": "继续",
+                         "snapshot": saved, "records": [record]}, "ok")
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        self.git("add", "--", "empty")
+        self.assertEqual(self.git("ls-files", "--stage", "-z").stdout.rstrip(b"\0"), stage)
+        for changed in (False, True):
+            if changed:
+                self.git("branch", "-m", saved["branch"] + "-renamed")
+            result = self.relay("resume", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertIs(report["git"]["branch_changed"], changed)
+            self.assertIs(report["git"]["head_changed"], False)
+            self.assertIsNone(report["git"]["index_changed"])
+            self.assertIs(report["git"]["drifted"], True if changed else None)
+            self.assertIs(report["records"][0]["current"], False)
+            for view in self.views():
+                self.assertIn("旧格式无法确认暂存区", view)
+                self.assertNotIn("无法确认保存时的分支身份", view)
+                self.assertEqual("分支已变化" in view, changed)
+                self.assertNotIn("对应当前快照", view)
+                self.assertIn("退出码 0", view)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertFalse(path.with_suffix(".lock").exists())
+        self.assertFalse((path.parent / "ran").exists())
+
     def test_missing_command_and_invalid_checkpoint_are_not_overwritten(self):
         self.save()
         bad_command = self.relay("record", "--", "relay-this-command-does-not-exist")
