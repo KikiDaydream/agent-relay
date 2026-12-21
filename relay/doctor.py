@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 
-from .cli import DIR, RelayError, load, path_for, repo_root, snapshot, snapshot_fingerprint
+from .cli import DIR, RelayError, load, path_for, repo_root, snapshot, snapshot_fingerprint, valid_branch_ref
 
 
 def _text(value) -> bool:
@@ -43,6 +43,8 @@ def _valid_file(name: str, entry) -> bool:
 def _validate_snapshot(saved: dict) -> None:
     if not _text(saved.get("branch")):
         raise RelayError("Git 快照缺少有效字段：branch")
+    if "branch_ref" in saved and not valid_branch_ref(saved["branch_ref"]):
+        raise RelayError("Git 快照缺少有效字段：branch_ref")
     head = saved.get("head")
     if not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", head):
         raise RelayError("Git 快照缺少有效字段：head")

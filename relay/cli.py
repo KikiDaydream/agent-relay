@@ -54,7 +54,9 @@ def sha(data: bytes) -> str:
 
 
 def snapshot_fingerprint(state: dict) -> str:
-    core = {key: state[key] for key in ("branch", "head", "index", "files")}
+    # Schema 1 also covers old snapshots. An explicit null ref means detached HEAD.
+    identity = "branch_ref" if "branch_ref" in state else "branch"
+    core = {key: state[key] for key in (identity, "head", "index", "files")}
     return sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
 
 
@@ -98,6 +100,49 @@ def read_index(root: Path) -> tuple[list[str], str, str]:
     return sorted(names), digest.hexdigest(), sha(b"\0".join(legacy))
 
 
+def read_branch_ref(root: Path) -> bytes | None:
+    p = subprocess.run(["git", "-C", str(root), "symbolic-ref", "--quiet", "HEAD"], capture_output=True)
+    if p.returncode == 1:
+        return None
+    if p.returncode:
+        detail = p.stderr.decode("utf-8", "replace").strip()
+        raise RelayError(f"git symbolic-ref --quiet HEAD 失败：{detail}")
+    return p.stdout.removesuffix(b"\n")
+
+
+def encode_branch_ref(raw: bytes | None) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # A full Git ref starts with refs/ and cannot contain a colon.
+        return "hex:" + raw.hex()
+
+
+def valid_branch_ref(ref: object) -> bool:
+    if ref is None:
+        return True
+    if not isinstance(ref, str):
+        return False
+    try:
+        raw = bytes.fromhex(ref[4:]) if ref.startswith("hex:") else ref.encode("utf-8")
+    except ValueError:
+        return False
+    return valid_git_ref(raw) and encode_branch_ref(raw) == ref
+
+
+def valid_git_ref(raw: bytes) -> bool:
+    # Validate Git's own bytes before interpreting any checkpoint encoding.
+    if not raw.startswith(b"refs/"):
+        return False
+    if raw.endswith(b".") or b".." in raw or b"@{" in raw:
+        return False
+    if any(c <= 32 or c == 127 or c in b"~^:?*[\\" for c in raw):
+        return False
+    return all(part and not part.startswith(b".") and not part.endswith(b".lock") for part in raw.split(b"/"))
+
+
 def snapshot(root: Path) -> dict:
     return _snapshot_with_legacy_index(root)[0]
 
@@ -125,10 +170,24 @@ def _snapshot_with_legacy_index(root: Path) -> tuple[dict, str]:
     head_proc = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], capture_output=True)
     if head_proc.returncode:
         raise RelayError("仓库没有可用的 HEAD 提交，先创建初始提交再使用。")
-    branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).decode("utf-8", "replace").strip() or "(detached)"
-    core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": index, "files": paths}
+    raw_ref = read_branch_ref(root)
+    if raw_ref is not None and not valid_git_ref(raw_ref):
+        raise RelayError("git symbolic-ref 返回的引用格式无效。")
+    ref = encode_branch_ref(raw_ref)
+    core = {"branch_ref": ref, "head": head_proc.stdout.decode("ascii").strip(), "index": index, "files": paths}
     core["fingerprint"] = snapshot_fingerprint(core)
+    # The label is for display only. Git's --short can change when a tag is added.
+    label = ("(detached HEAD)" if raw_ref is None else
+             raw_ref.removeprefix(b"refs/heads/").decode("utf-8", "backslashreplace"))
+    core["branch"] = label.encode("unicode_escape").decode("ascii") if label.isspace() else label
     return core, legacy_index
+
+
+def branch_changed(saved: dict, current: dict) -> bool | None:
+    # Explicit null means detached. A legacy short name cannot establish identity.
+    if "branch_ref" not in saved or not valid_branch_ref(saved["branch_ref"]):
+        return None
+    return saved["branch_ref"] != current["branch_ref"]
 
 
 def compare_snapshot(root: Path, saved: dict | None) -> tuple[dict, list[str], list[str], bool | None]:
@@ -145,7 +204,7 @@ def _snapshot_changes(root: Path, saved: dict | None) -> tuple[dict, list[str], 
 
     metadata = []
     head_drift = saved["head"] != current["head"] if saved.get("head") else None
-    branch_drift = saved["branch"] != current["branch"] if saved.get("branch") else None
+    branch_drift = branch_changed(saved, current)
     if head_drift:
         metadata.append("提交已变化")
     if branch_drift:
@@ -162,18 +221,20 @@ def _snapshot_changes(root: Path, saved: dict | None) -> tuple[dict, list[str], 
     if index_drift:
         metadata.append("暂存区已变化")
     drift = bool(metadata or changed)
-    warning = None
+    # Keep uncertainty separate from proven differences in any other field.
+    warnings = []
+    if branch_drift is None:
+        warnings.append("无法确认保存时的分支身份，请重新保存交接并重新记录验证命令。")
     if index == legacy_index:
-        warning = "旧格式无法确认暂存区是否变化，请重新保存交接并重新记录验证命令。"
+        warnings.append("旧格式无法确认暂存区是否变化，请重新保存交接并重新记录验证命令。")
     elif not index:
-        warning = "缺少暂存区摘要，无法确认暂存区是否变化。"
-    elif not drift and (not isinstance(oldfiles, dict) or not saved.get("head") or not saved.get("branch")
-                        or saved.get("fingerprint") != current["fingerprint"]):
-        warning = "快照信息不完整，无法确认是否变化。"
-    if warning:
-        metadata.append(warning)
-        if not drift:
-            drift = None
+        warnings.append("缺少暂存区摘要，无法确认暂存区是否变化。")
+    if not drift and not warnings and (not isinstance(oldfiles, dict) or head_drift is None
+                                       or saved.get("fingerprint") != current["fingerprint"]):
+        warnings.append("快照信息不完整，无法确认是否变化。")
+    if warnings and not drift:
+        drift = None
+    metadata.extend(warnings)
     return current, metadata, {"drifted": drift, "branch_changed": branch_drift,
                                "head_changed": head_drift, "index_changed": index_drift,
                                "changed_files": changed}
