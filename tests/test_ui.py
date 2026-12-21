@@ -10,6 +10,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -1102,6 +1103,76 @@ class BrowserUITests(RelayTestCase):
             self.assertIs(entry["current"], current)
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertFalse((self.root / "ran").exists())
+
+    def test_missing_root_subdirectory_and_null_cwd_stay_distinct_in_each_view(self):
+        self.relay("save", "--goal", "核对目录", "--next", "继续")
+        path = path_for(self.root)
+        data = json.loads(path.read_bytes())
+        marker = (self.root / "unexpected-command").resolve()
+        command = [sys.executable, "-B", "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+                   str(marker)]
+        fresh = "对应当前快照，执行前后指纹一致，结束指纹与当前匹配"
+        stale = "可能过期，执行前后指纹不同，结束指纹与当前匹配"
+        cases = [
+            ("legacy", {}, ".（旧版固定在仓库根目录执行）", 7, False, fresh),
+            ("root", {"cwd": "."}, ".（仓库根目录）", 0, True, stale),
+            ("child", {"cwd": "pkg/a<&>"}, "'pkg/a<&>'", 3, False, fresh),
+            ("null-cwd", {"cwd": None}, "未知（记录中的 cwd 为 null）", 9, True, stale),
+        ]
+        records = [{"command": [*command, label], **fields, "exit_code": code, "recorded_at": "time-" + label,
+                    "changed_during_run": changed, "fingerprint": data["snapshot"]["fingerprint"]}
+                   for label, fields, _, code, changed, _ in cases]
+
+        def fixture(entries):
+            path.write_bytes(json.dumps(dict(data, records=entries)).encode("ascii"))
+            return path.read_bytes(), path.stat().st_mtime_ns
+
+        def rows():
+            text = self.relay("resume").stdout.split("命令记录（未重新执行）：\n", 1)[1].splitlines()
+            status, page = self.request("GET", "/")
+            self.assertEqual(status, 200)
+            section = page.split("<h2>命令记录</h2>", 1)[1].split("</section>", 1)[0]
+            web = section.split('<div class="row">')[1:]
+            return text, web[::-1]
+
+        before = fixture(records)
+        exported = json.loads(self.relay("resume", "--json").stdout)["records"]
+        text, web = rows()
+        self.assertEqual((len(exported), len(text), len(web)), (4, 4, 4))
+        for index, (label, fields, directory, code, changed, explanation) in enumerate(cases):
+            rec = exported[index]
+            self.assertEqual(rec["command"], records[index]["command"])
+            self.assertEqual("cwd" in rec, "cwd" in fields)
+            if "cwd" in fields:
+                self.assertEqual(rec["cwd"], fields["cwd"])
+            self.assertEqual(rec["exit_code"], code)
+            self.assertIs(rec["current"], changed is False)
+            self.assertIs(rec["fingerprint_matches"], True)
+            self.assertIs(rec["changed_during_run"], changed)
+            for name, line in (("text", text[index]), ("HTTP", web[index])):
+                with self.subTest(label=label, view=name):
+                    for part in (shlex.join(rec["command"]), f"退出码 {code}", explanation,
+                                 "执行目录：" + directory, "time-" + label):
+                        self.assertIn(escape(part) if name == "HTTP" else part, line)
+                    self.assertEqual(line.count("执行目录："), 1)
+                    if label != "legacy":
+                        self.assertNotIn("旧版固定", line)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertFalse(marker.exists())
+
+        before = fixture([records[0], dict(records[1], changed_during_run=0), None, records[-1]])
+        invalid = self.relay("resume", "--json", expected=2)
+        self.assertEqual(invalid.stdout, "")
+        self.assertIn("第 2 条命令记录的变化标记无效", invalid.stderr)
+        self.assertNotIn("Traceback", invalid.stderr)
+        for lines in rows():
+            self.assertEqual(len(lines), 4)
+            self.assertIn("time-legacy", lines[0])
+            self.assertIn("第 2 条命令记录的变化标记无效", lines[1])
+            self.assertIn("第 3 条命令记录无效", lines[2])
+            self.assertIn("time-null-cwd", lines[3])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertFalse(marker.exists())
 
     def test_isolated_surrogates_do_not_hide_valid_history(self):
         save(self.root, argparse.Namespace(goal="任务", next_action="继续", done=[], blocker=[]))
