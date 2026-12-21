@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import errno
 import hashlib
 import io
 from io import StringIO
@@ -19,6 +20,8 @@ if __name__ == "__main__":
     sys.path.insert(0, str(PROJECT))
 
 from relay import cli, ui
+
+COUNTING_COMMAND = [sys.executable, "-B", "-c", "with open('runs', 'ab') as f: f.write(b'x')\nraise SystemExit(7)"]
 
 
 class RelayIntegrationTests(unittest.TestCase):
@@ -497,11 +500,14 @@ class RelayIntegrationTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), raw)
 
     def test_failure_evidence_and_later_untracked_drift(self):
+        self.env.pop("PYTHONUNBUFFERED", None)
         (self.root / "app.py").write_text("value = 2\n", encoding="utf-8")
         (self.root / "新文件.txt").write_text("保留", encoding="utf-8")
         self.save()
         result = self.relay("record", "--", sys.executable, "-c", "import sys; sys.exit(7)")
         self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "已记录退出码 7。\n")
+        self.assertEqual(result.stderr, "")
         before = self.relay("resume")
         self.assertEqual(before.returncode, 0, before.stderr)
         self.assertIn("未发现变化", before.stdout)
@@ -672,7 +678,7 @@ class RelayIntegrationTests(unittest.TestCase):
         checkpoint = self.root / ".agent-relay" / "checkpoint.json"
         before = checkpoint.read_bytes()
         command = [sys.executable, "-B", "-c", "from pathlib import Path; Path('ran').touch()"]
-        real_snapshot, real_run = cli.snapshot, subprocess.run
+        real_snapshot, real_popen = cli.snapshot, subprocess.Popen
         launches = []
 
         def snapshot(root):
@@ -681,18 +687,18 @@ class RelayIntegrationTests(unittest.TestCase):
                 move()
             return result
 
-        def run(argv, **kwargs):
+        def launch(argv, **kwargs):
             if argv == command:
                 launches.append(argv)
                 if at_launch:
                     move()
-            return real_run(argv, **kwargs)
+            return real_popen(argv, **kwargs)
 
         previous = Path.cwd()
         errors = io.StringIO()
         try:
             os.chdir(caller)
-            with patch.object(cli, "snapshot", snapshot), patch.object(subprocess, "run", run), redirect_stderr(errors):
+            with patch.object(cli, "snapshot", snapshot), patch.object(subprocess, "Popen", launch), redirect_stderr(errors):
                 code = cli.main(["record", "--here", "--", *command])
         finally:
             os.chdir(previous)
@@ -1320,6 +1326,158 @@ sys.exit(rc)
             self.assertIn(message, result.stderr)
         self.assertEqual((self.root / "runs").read_bytes(), b"x")
         self.assertEqual(checkpoint.read_bytes(), original)
+
+    def test_interrupted_wait_preserves_observed_exit_and_propagates_interrupt(self):
+        self.save()
+        checkpoint = cli.path_for(self.root)
+        original = checkpoint.read_bytes()
+        args = cli.parser().parse_args(["record", "--", *COUNTING_COMMAND])
+        wait = subprocess.Popen.wait
+
+        def interrupt_at_exit(proc, *args, **kwargs):
+            code = wait(proc, *args, **kwargs)
+            if proc.args == COUNTING_COMMAND:
+                # Reproduce Ctrl+C after the exit was observed without signalling the test runner.
+                raise KeyboardInterrupt
+            return code
+
+        errors = io.StringIO()
+        with patch.object(subprocess.Popen, "wait", interrupt_at_exit), redirect_stderr(errors):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.record(self.root, args)
+        self.assertIn("命令已执行（退出码 7）", errors.getvalue())
+        self.assertIn("未记录结果", errors.getvalue())
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        self.assertEqual(checkpoint.read_bytes(), original)
+
+    def test_cleanup_wait_failure_preserves_original_interrupt(self):
+        self.save()
+        checkpoint = cli.path_for(self.root)
+        original = checkpoint.read_bytes()
+        args = cli.parser().parse_args(["record", "--", *COUNTING_COMMAND])
+        interrupt = KeyboardInterrupt()
+        errors = io.StringIO()
+        with patch.object(cli, "snapshot"), patch.object(subprocess, "Popen") as launch, redirect_stderr(errors):
+            child = launch.return_value
+            child.returncode = None
+            child.wait.side_effect = [interrupt, OSError("cleanup wait failed")]
+            child.__exit__.side_effect = OSError("context cleanup failed")
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                cli.record(self.root, args)
+        self.assertIs(caught.exception, interrupt)
+        launch.assert_called_once()
+        child.kill.assert_called_once_with()
+        self.assertEqual(child.wait.call_count, 2)
+        self.assertTrue(0 < child.wait.call_args.kwargs["timeout"] <= 1)
+        self.assertIn("退出码未知", errors.getvalue())
+        self.assertIn("未记录结果", errors.getvalue())
+        self.assertEqual(checkpoint.read_bytes(), original)
+
+    def test_interrupt_inside_replace_does_not_guess_write_outcome(self):
+        self.save()
+        args = cli.parser().parse_args(["record", "--", *COUNTING_COMMAND])
+        replace = os.replace
+
+        def interrupt_after_replace(src, dst):
+            replace(src, dst)
+            raise KeyboardInterrupt
+
+        errors = io.StringIO()
+        with patch.object(os, "replace", interrupt_after_replace), redirect_stderr(errors):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.record(self.root, args)
+        self.assertIn("退出码 7", errors.getvalue())
+        self.assertIn("无法确认结果是否已写入", errors.getvalue())
+        self.assertNotIn("未记录结果", errors.getvalue())
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        self.assertEqual([r["exit_code"] for r in cli.load(self.root)["records"]], [7])
+
+    def test_failed_temp_cleanup_preserves_replace_interrupt(self):
+        self.save()
+        checkpoint = cli.path_for(self.root)
+        original = checkpoint.read_bytes()
+        args = cli.parser().parse_args(["record", "--", *COUNTING_COMMAND])
+        interrupt = KeyboardInterrupt()
+        errors = io.StringIO()
+        with (patch.object(os, "replace", side_effect=interrupt) as replace,
+              patch.object(os, "unlink", side_effect=PermissionError) as unlink,
+              redirect_stderr(errors)):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                cli.record(self.root, args)
+        self.assertIs(caught.exception, interrupt)
+        replace.assert_called_once()
+        pending = replace.call_args.args[0]
+        unlink.assert_called_once_with(pending)
+        self.assertEqual(list(checkpoint.parent.glob(".relay-*.tmp")), [Path(pending)])
+        self.assertIn("退出码 7", errors.getvalue())
+        self.assertIn("无法确认结果是否已写入", errors.getvalue())
+        self.assertNotIn("未记录结果", errors.getvalue())
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        self.assertEqual(checkpoint.read_bytes(), original)
+
+    def test_broken_confirmation_pipe_reports_committed_result(self):
+        self.check_broken_confirmation_pipe("-u")
+
+    def test_buffered_broken_confirmation_pipe_reports_committed_result(self):
+        self.check_broken_confirmation_pipe()
+
+    def check_broken_confirmation_pipe(self, *python_flags):
+        self.env.pop("PYTHONUNBUFFERED", None)
+        self.save()
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as output:
+            result = subprocess.run(
+                [sys.executable, "-B", *python_flags, "-m", "relay", "record", "--", *COUNTING_COMMAND],
+                cwd=self.root, env=self.env, stdout=output, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", timeout=30,
+            )
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        records = cli.load(self.root)["records"]
+        self.assertEqual([(r["command"], r["exit_code"]) for r in records], [(COUNTING_COMMAND, 7)])
+        self.assertEqual(result.stderr.count("命令已执行（退出码 7）"), 1, result.stderr)
+        self.assertEqual(result.stderr.count("结果已记录"), 1, result.stderr)
+        self.assertNotIn("未记录", result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+
+    def test_confirmation_flush_error_preserves_custom_stream_and_history(self):
+        self.save()
+        previous = self.relay("record", "--", sys.executable, "-c", "pass")
+        self.assertEqual(previous.returncode, 0, previous.stderr)
+        self.assertEqual(previous.stdout, "已记录退出码 0。\n")
+        history = cli.load(self.root)["records"]
+        args = cli.parser().parse_args(["record", "--", *COUNTING_COMMAND])
+        output = io.StringIO()
+        failure = OSError(errno.EINVAL, "invalid argument")
+        with redirect_stdout(output), patch.object(output, "flush", side_effect=failure):
+            with self.assertRaises(cli.RelayError) as caught:
+                cli.record(self.root, args)
+            self.assertIs(sys.stdout, output)
+        self.assertIs(caught.exception.__cause__, failure)
+        self.assertEqual(str(caught.exception).count("结果已记录"), 1)
+        self.assertEqual(output.getvalue(), "已记录退出码 7。\n")
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        records = cli.load(self.root)["records"]
+        self.assertEqual(records[:-1], history)
+        self.assertEqual([r["exit_code"] for r in records], [0, 7])
+
+    def test_confirmation_rejects_short_write_without_buffering_a_retry(self):
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(output, "write", return_value=1) as write:
+            with self.assertRaises(OSError):
+                cli._confirm_record(7)
+            write.assert_called_once_with("已记录退出码 7。\n")
+            self.assertFalse(output.closed)
+
+        raw = io.BytesIO()
+        with io.TextIOWrapper(io.BufferedWriter(raw), encoding="ascii", errors="backslashreplace") as out:
+            with (patch.object(cli, "sys", stdout=out, __stdout__=out),
+                  patch.object(raw, "write", return_value=1) as write):
+                with self.assertRaises(OSError):
+                    cli._confirm_record(7)
+                out.flush()
+                write.assert_called_once_with(("已记录退出码 7。" + os.linesep).encode("ascii", "backslashreplace"))
 
     def test_first_save_requires_goal_and_next(self):
         self.assertEqual(self.relay("save", "--goal", "x").returncode, 2)

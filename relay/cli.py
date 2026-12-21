@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -37,16 +38,20 @@ class StaleCheckpoint(RelayError):
     pass
 
 
-def print_text(message: str, *, file=None, end="\n", flush=False) -> None:
+def _stream_text(message: str, stream) -> str:
     """Escape unsupported characters before writing, without changing the caller's stream."""
-    stream = sys.stdout if file is None else file
     encoding = getattr(stream, "encoding", None)
     if isinstance(encoding, str):
         try:
             message.encode(encoding)
         except UnicodeEncodeError:
             message = message.encode(encoding, "backslashreplace").decode(encoding)
-    print(message, file=stream, end=end, flush=flush)
+    return message
+
+
+def print_text(message: str, *, file=None, end="\n", flush=False) -> None:
+    stream = sys.stdout if file is None else file
+    print(_stream_text(message, stream), file=stream, end=end, flush=flush)
 
 
 class _RelayParser(argparse.ArgumentParser):
@@ -365,9 +370,12 @@ def _write_checkpoint(root: Path, data: dict) -> None:
                 if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 5:
                     raise
                 time.sleep(0.01 * 2**attempt)
-    finally:
-        if name and os.path.exists(name):
-            os.unlink(name)
+    except BaseException:
+        # A failed cleanup must not replace an interrupt at the commit boundary.
+        if name:
+            with suppress(OSError):
+                os.unlink(name)
+        raise
 
 
 def list_arg(parser, name, help_text):
@@ -501,6 +509,30 @@ def _check_here(root: Path, expected: _HereLocation | None, *, before_launch: bo
     raise RelayError(f"{reason}\n请先核对命令效果，勿直接重跑。") from snapshot_error
 
 
+def _command_status(proc: subprocess.Popen | None) -> str:
+    if proc is None:
+        return "无法确认命令是否已启动，退出码未知"
+    if proc.returncode is None:
+        return "命令已启动，可能仍在运行，退出码未知"
+    return f"命令已执行（退出码 {proc.returncode}）"
+
+
+def _confirm_record(exit_code: int) -> None:
+    out = sys.stdout
+    message = _stream_text(f"已记录退出码 {exit_code}。", out)
+    if out is sys.__stdout__ and isinstance(out, io.TextIOWrapper) and not out.isatty():
+        # A failed BufferedWriter.flush() leaves bytes for Python to retry at
+        # shutdown, replacing the CLI's exit code with 120. Bypass it for this line.
+        out.flush()
+        line = (message + os.linesep).encode(out.encoding, out.errors)
+        out = out.buffer.raw if isinstance(out.buffer, io.BufferedWriter) else out.buffer
+    else:
+        line = message + "\n"
+    if out is None or out.write(line) != len(line):
+        raise OSError("记录确认信息输出不完整。")
+    out.flush()
+
+
 def record(root: Path, args) -> int:
     here = _here_location(root) if getattr(args, "here", False) else None
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
@@ -522,12 +554,26 @@ def record(root: Path, args) -> int:
     if show_cwd:
         print_text(f"执行目录：{display_cwd(relative_cwd, sys.stderr)}", file=sys.stderr, flush=True)
     start = time.monotonic()
+    proc = None
+    recorded: bool | None = False
     try:
+        # Keep the handle so an interrupted wait can report what we actually observed.
         # Inherit the verified directory. Its old pathname may have been reused.
-        proc = subprocess.run(command, cwd=None if here else root, check=False)
-    except OSError as exc:
-        raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
-    try:
+        proc = subprocess.Popen(command, cwd=None if here else root)
+        try:
+            proc.wait()
+        except BaseException:
+            # No pipes to close. Popen.__exit__ could wait again and mask the
+            # original interrupt, so bound the cleanup wait here instead.
+            if proc.returncode is None:
+                with suppress(OSError):
+                    proc.kill()
+                try:
+                    proc.wait(timeout=0.25)
+                except (OSError, subprocess.TimeoutExpired):
+                    with suppress(OSError):
+                        proc.poll()
+            raise
         _check_here(root, here)
         try:
             after = snapshot(root)
@@ -543,10 +589,25 @@ def record(root: Path, args) -> int:
             if revision != expected_revision:
                 raise StaleCheckpoint("执行期间交接记录被其他进程修改，未覆盖，请重新核对。")
             data["records"].append(entry)
+            # An interrupt inside the writer can fall on either side of os.replace.
+            recorded = None
             _write_checkpoint(root, data)
+            recorded = True
+        _confirm_record(proc.returncode)
+    except KeyboardInterrupt:
+        if recorded is None:
+            state = "无法确认结果是否已写入"
+        else:
+            state = "结果已记录" if recorded else "未记录结果"
+        with suppress(OSError, ValueError):
+            print_text(f"relay: 操作中断。{_command_status(proc)}，{state}。请先核对命令影响和交接记录。", file=sys.stderr)
+        raise
     except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
-        raise RelayError(f"命令已执行（退出码 {proc.returncode}），但未记录结果：{exc}") from exc
-    print_text(f"已记录退出码 {proc.returncode}。", flush=True)
+        if proc is None:
+            raise RelayError(f"命令未能启动，没有记录为已执行：{exc}") from exc
+        if recorded:
+            raise RelayError(f"{_command_status(proc)}，结果已记录，但后续操作失败：{exc}") from exc
+        raise RelayError(f"{_command_status(proc)}，但未记录结果：{exc}") from exc
     return 0 if proc.returncode == 0 else 1
 
 
