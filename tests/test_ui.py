@@ -1050,6 +1050,36 @@ class BrowserUITests(RelayTestCase):
                     self.assertLess(page.index("last</div>"), page.index("第 2 条命令记录"))
                     self.assertLess(page.index("第 2 条命令记录"), page.index("first&lt;ok&gt;"))
 
+    def test_record_directories_are_escaped_and_read_only(self):
+        folder = self.root / "项目 🧪 A & B's"
+        folder.mkdir()
+        relay = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "run_relay.py")]
+        subprocess.run([*relay, "save", "--goal", "任务", "--next", "继续"], cwd=folder, check=True, capture_output=True)
+        for options in ([], ["--here"]):
+            subprocess.run([*relay, "record", *options, "--", sys.executable, "-B", "-c",
+                            "from pathlib import Path; Path('runs').open('a').write('x')"],
+                           cwd=folder, check=True, capture_output=True)
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        data = json.loads(checkpoint.read_bytes())
+        legacy = data["records"][0].copy()
+        del legacy["cwd"]
+        labels = (".（仓库根目录）", ".（旧版固定在仓库根目录执行）")
+        data["records"].extend([legacy, dict(legacy, cwd='<b>"test"</b>\nnext')])
+        data["records"].extend(dict(legacy, cwd=label) for label in labels)
+        checkpoint.write_text(json.dumps(data), encoding="utf-8")
+        before = checkpoint.read_bytes()
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200, page)
+        self.assertIn("执行目录：&quot;项目 🧪 A &amp; B&#x27;s&quot;", page)
+        for label in labels:
+            self.assertIn(f"执行目录：{label}</div>", page)
+            self.assertIn(f"执行目录：&#x27;{label}&#x27;</div>", page)
+        self.assertIn(r"&lt;b&gt;&quot;test&quot;&lt;/b&gt;\nnext", page)
+        self.assertNotIn('<b>"test"</b>', page)
+        self.assertEqual(checkpoint.read_bytes(), before)
+        for directory in (self.root, folder):
+            self.assertEqual((directory / "runs").read_text(), "x")
+
 
 if __name__ == "__main__":
     unittest.main()
