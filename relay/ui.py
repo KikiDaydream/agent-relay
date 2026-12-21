@@ -3,15 +3,46 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import re
 import secrets
 import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .cli import RelayError, load, save, snapshot
+from .cli import RelayError, StaleCheckpoint, load_versioned, save, snapshot
+
+FORM_LIMIT = 32768
+REVISION_PREFIX = "&revision="
+REQUEST_LIMIT = FORM_LIMIT + len(REVISION_PREFIX) + 64
+FIELDS = {"goal": "任务目标", "next": "下一步", "done": "已完成", "blocker": "阻碍"}
+FORM_ERRORS = (RelayError, OSError, ValueError, KeyError, TypeError)
+
+# Native form submission converts textarea line breaks to CRLF before encoding.
+SIZE_CHECK = r"""
+const form = document.querySelector("form");
+const warning = document.getElementById("size-error");
+form.addEventListener("submit", event => {
+    const fields = new URLSearchParams();
+    for (const [key, value] of new FormData(form)) {
+        if (key !== "revision") fields.append(key, value.replace(/\r\n?|\n/g, "\r\n"));
+    }
+    const size = fields.toString().length;
+    const limit = Number(form.dataset.limit);
+    if (size > limit) {
+        event.preventDefault();
+        warning.textContent = "表单编码后为 " + size + " 字节，超过 " + limit + " 字节。请精简内容后再保存。";
+        warning.hidden = false;
+        warning.scrollIntoView({block: "nearest"});
+    }
+});
+form.addEventListener("input", () => { warning.hidden = true; });
+"""
+SCRIPT_HASH = base64.b64encode(hashlib.sha256(SIZE_CHECK.encode()).digest()).decode()
 
 
 def esc(value) -> str:
@@ -32,12 +63,28 @@ input,textarea{width:100%;font:inherit;color:var(--ink);border:1px solid #cbd9dd
 button,.button{display:inline-block;border:0;border-radius:9px;background:var(--teal);color:white;padding:10px 16px;font:inherit;font-weight:700;cursor:pointer;text-decoration:none}.button.secondary{background:#e9f1f1;color:#285b58}
 .actions{display:flex;align-items:center;gap:12px;margin-top:20px;flex-wrap:wrap}.rows{display:grid;gap:12px}.row{border-top:1px solid #edf1f2;padding-top:12px;overflow-wrap:anywhere}.row:first-child{border:0;padding:0}.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
 .label{font-size:12px;color:var(--muted);margin-bottom:3px}.value{font-weight:650}.empty{color:var(--muted);font-size:14px}.list{margin:0;padding-left:20px}.list li{margin:5px 0;overflow-wrap:anywhere}.notice{padding:12px 14px;background:#fff3e2;border:1px solid #f5deb9;border-radius:9px;color:#825313;margin-bottom:20px}.foot{margin-top:22px;color:var(--muted);font-size:12px}
+.saved{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:760px){.grid{grid-template-columns:1fr}.intro{align-items:start;flex-direction:column}header{padding:19px 20px}.header-note{display:none}main{padding:27px 16px 50px}h1{font-size:27px}}
 """
 
 
-def render(root: Path, token: str, message: str = "") -> str:
-    data = load(root, required=False)
+def editor(token: str, revision: str, fields: dict, *, confirm: bool = False) -> str:
+    def textarea(key):
+        # HTML discards the first newline immediately after a textarea start tag.
+        value = fields[key]
+        return ("\n" if value.startswith(("\r", "\n")) else "") + esc(value)
+
+    return f'''<form method="post" action="/save" autocomplete="off" data-limit="{FORM_LIMIT}"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(fields['goal'])}">
+<label for="next">下一步</label><input id="next" name="next" required maxlength="4000" placeholder="例如：检查失败的测试" value="{esc(fields['next'])}">
+<label for="done">已完成 <span class="small">每行一项</span></label><textarea id="done" name="done" maxlength="8000" placeholder="记录已完成的工作">{textarea('done')}</textarea>
+<label for="blocker">阻碍 <span class="small">每行一项</span></label><textarea id="blocker" name="blocker" maxlength="8000" placeholder="记录未解决的问题">{textarea('blocker')}</textarea>
+<div class="notice" id="size-error" role="alert" hidden></div>
+<div class="actions"><button type="submit">{"确认覆盖并保存" if confirm else "保存交接"}</button><span class="small">保存当前工作区快照</span></div></form>
+<script>{SIZE_CHECK}</script>'''
+
+
+def render(root: Path, token: str, *, draft: dict | None = None, error: str = "") -> str:
+    data, revision = load_versioned(root, required=False)
     current = snapshot(root)
     old = data["snapshot"] if data else None
     changed = sorted(n for n in set((old or {}).get("files", {})) | set(current["files"])
@@ -62,20 +109,33 @@ def render(root: Path, token: str, message: str = "") -> str:
         if old.get("index") != current["index"]: metadata.append("暂存区已变化")
     details = ''.join(f'<li>{esc(item)}</li>' for item in metadata) + files_html
     detail_html = f'<ul class="list">{details}</ul>' if details else '<p class="empty">' + ("保存后可在这里查看变化。" if not data else "没有发现文件、分支或暂存区变化。") + '</p>'
-    claims = '\n'.join(data.get('done_claims', [])) if data else ''
-    blockers = '\n'.join(data.get('blockers', [])) if data else ''
-    notice = f'<div class="notice" role="alert">{esc(message)}</div>' if message else ''
+    saved = {"goal": (data or {}).get("goal", ""), "next": (data or {}).get("next_action", ""),
+             "done": "\n".join((data or {}).get("done_claims", [])),
+             "blocker": "\n".join((data or {}).get("blockers", []))}
+    fields = draft if draft is not None else saved
+    comparison = ""
+    if draft is not None:
+        stale = revision != draft["revision"]
+        if error:
+            # A failed save cannot authorize overwriting a newer checkpoint.
+            revision = draft["revision"]
+            if stale:
+                error += "交接记录已有更新，更正后提交仍需重新核对。"
+        else:
+            error = "交接已被其他窗口或命令行修改。"
+        if data or stale:
+            error += "请对照已保存内容编辑草稿。确认保存将用草稿覆盖已保存的四项内容，保留命令记录。"
+            rows = "".join(f'<div class="row"><div class="label">{label}</div><div class="saved">{esc(saved[key]) or "（空）"}</div></div>'
+                           for key, label in FIELDS.items())
+            comparison = f'<section class="card"><h2>已保存内容</h2><div class="rows">{rows}</div></section>'
+    notice = f'<div class="notice" role="alert">{esc(error)}</div>' if error else ''
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Relay · 任务交接</title><style>{STYLE}</style></head>
 <body><header><div class="brand"><span>◈</span> Agent Relay</div><div class="header-note">本地工作区 · 任务交接</div></header><main>
 <div class="intro"><div><div class="eyebrow">WORKSPACE / HANDOFF</div><h1>把工作交接清楚</h1><p class="subtitle">保存当前任务，让下一位接手者知道从哪里继续。</p></div>{status}</div>
-{notice}<div class="grid"><div class="stack"><section class="card"><div class="card-head"><div><h2>任务交接</h2><div class="small">以下内容由填写者提供，尚未独立验证</div></div><span class="pill neutral">自述</span></div>
-<form method="post" action="/save"><input type="hidden" name="token" value="{esc(token)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(data.get('goal', '') if data else '')}">
-<label for="next">下一步</label><input id="next" name="next" required maxlength="4000" placeholder="例如：检查失败的测试" value="{esc(data.get('next_action', '') if data else '')}">
-<label for="done">已完成 <span class="small">每行一项</span></label><textarea id="done" name="done" maxlength="8000" placeholder="记录已完成的工作">{esc(claims)}</textarea>
-<label for="blocker">阻碍 <span class="small">每行一项</span></label><textarea id="blocker" name="blocker" maxlength="8000" placeholder="记录未解决的问题">{esc(blockers)}</textarea>
-<div class="actions"><button type="submit">保存交接</button><span class="small">保存当前工作区快照</span></div></form></section>
+{notice}<div class="grid"><div class="stack"><section class="card"><div class="card-head"><div><h2>{"你的草稿" if draft else "任务交接"}</h2><div class="small">以下内容由填写者提供，尚未独立验证</div></div><span class="pill neutral">自述</span></div>
+{editor(token, revision, fields, confirm=bool(comparison))}</section>
 <section class="card"><div class="card-head"><div><h2>命令记录</h2><div class="small">实际执行时的退出码；不会自动重新运行</div></div><span class="pill neutral">{len(old_records)} 条</span></div><div class="rows">{records_html}</div></section></div>
-<div class="stack"><section class="card"><div class="card-head"><div><h2>工作区状态</h2><div class="small">与上次保存的快照比较</div></div>{status}</div><div class="rows"><div class="row"><div class="label">仓库</div><div class="value">{esc(root.name)}</div><div class="mono small">{esc(root)}</div></div><div class="row"><div class="label">当前分支 / 提交</div><div class="value">{esc(current['branch'])} <span class="mono">{esc(current['head'][:12])}</span></div></div><div class="row"><div class="label">保存时间</div><div class="value">{esc(data.get('saved_at', '尚未保存') if data else '尚未保存')}</div></div></div></section>
+<div class="stack">{comparison}<section class="card"><div class="card-head"><div><h2>工作区状态</h2><div class="small">与上次保存的快照比较</div></div>{status}</div><div class="rows"><div class="row"><div class="label">仓库</div><div class="value">{esc(root.name)}</div><div class="mono small">{esc(root)}</div></div><div class="row"><div class="label">当前分支 / 提交</div><div class="value">{esc(current['branch'])} <span class="mono">{esc(current['head'][:12])}</span></div></div><div class="row"><div class="label">保存时间</div><div class="value">{esc(data.get('saved_at', '尚未保存') if data else '尚未保存')}</div></div></div></section>
 <section class="card"><div class="card-head"><div><h2>变化明细</h2><div class="small">忽略文件和子模块内部未纳入比较</div></div></div>{detail_html}<div class="actions"><a class="button secondary" href="/">刷新状态</a></div></section>
 <section class="card"><h2>怎样记录验证？</h2><p class="small">在目标仓库的终端执行命令，结果会出现在这里。网页不会执行命令。</p><div class="mono">relay record -- python -m unittest</div></section></div></div>
 <div class="foot">仅在本机运行 · 不上传记录 · Git 观察不等于任务已完成</div></main></body></html>'''
@@ -103,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
         payload = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'sha256-{SCRIPT_HASH}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
@@ -116,9 +176,10 @@ class Handler(BaseHTTPRequestHandler):
         if urlsplit(self.path).path != "/":
             return self.respond("Not found", 404)
         try:
-            self.respond(render(self.server.root, self.server.token))
-        except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
-            self.respond(f"<p>无法读取交接：{esc(exc)}</p>", 500)
+            page = render(self.server.root, self.server.token)
+        except FORM_ERRORS as exc:
+            return self.respond(f"<p>无法读取交接：{esc(exc)}</p>", 500)
+        self.respond(page)
 
     def do_POST(self):
         origin = self.headers.get("Origin")
@@ -129,25 +190,68 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond("Not found", 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length < 1 or length > 32768:
+            if not 1 <= length <= REQUEST_LIMIT:
                 return self.respond("Invalid request size", 400)
-            data = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True, max_num_fields=8)
-            token = data.get("token", [""])[0]
-            if not secrets.compare_digest(token, self.server.token):
-                return self.respond("Forbidden", 403)
-            goal, next_action = data.get("goal", [""])[0].strip(), data.get("next", [""])[0].strip()
-            if not goal or not next_action:
-                return self.respond(render(self.server.root, self.server.token, "请填写任务目标和下一步。"), 400)
-            if len(goal) > 4000 or len(next_action) > 4000 or any(len(data.get(k, [""])[0]) > 8000 for k in ("done", "blocker")):
-                return self.respond("Input too long", 400)
-            lines = lambda key: [line.strip() for line in data.get(key, [""])[0].splitlines() if line.strip()]
-            save(self.server.root, argparse.Namespace(goal=goal, next_action=next_action, done=lines("done"), blocker=lines("blocker")))
-            self.send_response(303)
-            self.send_header("Location", "/")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-        except (RelayError, OSError, ValueError, UnicodeError, KeyError, TypeError) as exc:
-            self.respond(f"<p>保存失败：{esc(exc)}</p>", 400)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return self.respond("Incomplete request", 400)
+            page, status = self.save_form(body)
+        except FORM_ERRORS as exc:
+            return self.respond(f"<p>保存失败：{esc(exc)}</p>", 400)
+        if status != 303:
+            return self.respond(page, status)
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def save_form(self, body: bytes) -> tuple[str, int]:
+        data = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=6)
+        token = data.get("token", [""])[0]
+        if not secrets.compare_digest(token, self.server.token):
+            return "Forbidden", 403
+        if data.keys() - {"token", "revision", *FIELDS} or any(len(values) != 1 for values in data.values()):
+            return "Invalid form fields", 400
+        revision = data.get("revision", [""])[0]
+        if not re.fullmatch(r"missing|[0-9a-f]{64}", revision):
+            return "Invalid revision", 400
+        draft = {key: data.get(key, [""])[0] for key in FIELDS}
+        draft["revision"] = revision
+        goal, next_action = draft["goal"].strip(), draft["next"].strip()
+        error = ""
+        # Only the canonical ASCII revision field is exempt from the original wire budget.
+        if len(body) - len(REVISION_PREFIX + revision) > FORM_LIMIT:
+            error = f"表单编码后超过 {FORM_LIMIT} 字节，请精简内容后再保存。"
+        elif not goal or not next_action:
+            error = "请填写任务目标和下一步。"
+        elif len(goal) > 4000 or len(next_action) > 4000 or any(len(draft[k]) > 8000 for k in ("done", "blocker")):
+            error = "任务目标和下一步各限 4000 字，已完成和阻碍各限 8000 字。"
+        if error:
+            return self.draft_response(draft, error)
+
+        def lines(key):
+            return [line.strip() for line in draft[key].splitlines() if line.strip()]
+
+        args = argparse.Namespace(goal=goal, next_action=next_action, done=lines("done"), blocker=lines("blocker"))
+        try:
+            save(self.server.root, args, expected_revision=revision)
+        except StaleCheckpoint:
+            return self.draft_response(draft)
+        except FORM_ERRORS as exc:
+            return self.draft_response(draft, f"保存失败：{exc}。")
+        return "", 303
+
+    def draft_response(self, draft: dict, error: str = "") -> tuple[str, int]:
+        token = self.server.token
+        try:
+            return render(self.server.root, token, draft=draft, error=error), 400 if error else 409
+        except FORM_ERRORS as exc:
+            # The same read or snapshot failure may also prevent rendering the dashboard.
+            message = f"{error}暂时无法核对交接记录：{exc}。请保留草稿，恢复后重试。"
+            page = (f'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>交接草稿</title><style>{STYLE}</style>'
+                    f'<main><div class="notice" role="alert">{esc(message)}</div><h2>你的草稿</h2>'
+                    f'{editor(token, draft["revision"], draft)}</main></html>')
+            return page, 400
 
 
 def serve(root: Path, port: int = 0, open_browser: bool = True) -> int:

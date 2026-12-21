@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,11 +80,70 @@ class RelayIntegrationTests(unittest.TestCase):
         self.save()
         bad_command = self.relay("record", "--", "relay-this-command-does-not-exist")
         self.assertEqual(bad_command.returncode, 2)
+        self.assertIn("命令未能启动", bad_command.stderr)
+        self.assertNotIn("命令已执行", bad_command.stderr)
         data_path = self.root / ".agent-relay" / "checkpoint.json"
         self.assertEqual(json.loads(data_path.read_text(encoding="utf-8"))["records"], [])
         data_path.write_text("not json", encoding="utf-8")
         self.assertEqual(self.relay("save", "--goal", "x", "--next", "y").returncode, 2)
         self.assertEqual(data_path.read_text(encoding="utf-8"), "not json")
+
+    def test_record_requires_valid_checkpoint_and_write_lock_before_execution(self):
+        marker = self.root / "runs"
+        command = ["record", "--", sys.executable, "-c", "open('runs', 'a').write('x')"]
+        folder = self.root / ".agent-relay"
+        checkpoint = folder / "checkpoint.json"
+        lock = folder / "checkpoint.lock"
+
+        def rejected():
+            before = checkpoint.read_bytes() if checkpoint.exists() else None
+            result = self.relay(*command)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn("命令已执行", result.stderr)
+            self.assertFalse(marker.exists())
+            self.assertEqual(checkpoint.read_bytes() if checkpoint.exists() else None, before)
+
+        rejected()
+        self.assertFalse(folder.exists())
+        self.save()
+        mode = lock.stat().st_mode
+        try:
+            lock.chmod(stat.S_IREAD)
+            if not os.access(lock, os.W_OK):
+                rejected()
+        finally:
+            lock.chmod(mode)
+        lock.unlink()
+        mode = folder.stat().st_mode
+        try:
+            folder.chmod(0o555)
+            if not os.access(folder, os.W_OK):
+                rejected()
+                self.assertFalse(lock.exists())
+        finally:
+            folder.chmod(mode)
+        checkpoint.write_text("not json", encoding="utf-8")
+        rejected()
+
+    def test_record_reports_permission_loss_after_one_execution(self):
+        self.save()
+        checkpoint = self.root / ".agent-relay" / "checkpoint.json"
+        original = checkpoint.read_bytes()
+        lock = checkpoint.with_suffix(".lock")
+        if os.name != "nt" and os.geteuid() == 0:
+            self.skipTest("root can still write a read-only lock")
+        command = ("import os; open('runs', 'a').write('x'); "
+                   "os.chmod('.agent-relay/checkpoint.lock', 0o400); raise SystemExit(7)")
+        mode = lock.stat().st_mode
+        try:
+            result = self.relay("record", "--", sys.executable, "-c", command)
+        finally:
+            lock.chmod(mode)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        for message in ("命令已执行", "退出码 7", "未记录"):
+            self.assertIn(message, result.stderr)
+        self.assertEqual((self.root / "runs").read_bytes(), b"x")
+        self.assertEqual(checkpoint.read_bytes(), original)
 
     def test_first_save_requires_goal_and_next(self):
         self.assertEqual(self.relay("save", "--goal", "x").returncode, 2)
