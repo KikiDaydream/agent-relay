@@ -36,6 +36,49 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def read_branch_ref(root: Path) -> bytes | None:
+    p = subprocess.run(["git", "-C", str(root), "symbolic-ref", "--quiet", "HEAD"], capture_output=True)
+    if p.returncode == 1:
+        return None
+    if p.returncode:
+        detail = p.stderr.decode("utf-8", "replace").strip()
+        raise RelayError(f"git symbolic-ref --quiet HEAD 失败：{detail}")
+    return p.stdout.removesuffix(b"\n")
+
+
+def encode_branch_ref(raw: bytes | None) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # A full Git ref starts with refs/ and cannot contain a colon.
+        return "hex:" + raw.hex()
+
+
+def valid_branch_ref(ref: object) -> bool:
+    if ref is None:
+        return True
+    if not isinstance(ref, str):
+        return False
+    try:
+        raw = bytes.fromhex(ref[4:]) if ref.startswith("hex:") else ref.encode("utf-8")
+    except ValueError:
+        return False
+    return valid_git_ref(raw) and encode_branch_ref(raw) == ref
+
+
+def valid_git_ref(raw: bytes) -> bool:
+    # Validate Git's own bytes before interpreting any checkpoint encoding.
+    if not raw.startswith(b"refs/"):
+        return False
+    if raw.endswith(b".") or b".." in raw or b"@{" in raw:
+        return False
+    if any(c <= 32 or c == 127 or c in b"~^:?*[\\" for c in raw):
+        return False
+    return all(part and not part.startswith(b".") and not part.endswith(b".lock") for part in raw.split(b"/"))
+
+
 def snapshot(root: Path) -> dict:
     # Git supplies names: ignored files are deliberately excluded. Relay's own
     # files are excluded even if somebody later stages them.
@@ -65,10 +108,55 @@ def snapshot(root: Path) -> dict:
     head_proc = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], capture_output=True)
     if head_proc.returncode:
         raise RelayError("仓库没有可用的 HEAD 提交，先创建初始提交再使用。")
-    branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).decode("utf-8", "replace").strip() or "(detached)"
-    core = {"branch": branch, "head": head_proc.stdout.decode("ascii").strip(), "index": sha(b"\0".join(index_records)), "files": paths}
+    raw_ref = read_branch_ref(root)
+    if raw_ref is not None and not valid_git_ref(raw_ref):
+        raise RelayError("git symbolic-ref 返回的引用格式无效。")
+    ref = encode_branch_ref(raw_ref)
+    core = {"branch_ref": ref, "head": head_proc.stdout.decode("ascii").strip(), "index": sha(b"\0".join(index_records)), "files": paths}
     core["fingerprint"] = sha(json.dumps(core, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode())
+    # The label is for display only. Git's --short can change when a tag is added.
+    label = ("(detached HEAD)" if raw_ref is None else
+             raw_ref.removeprefix(b"refs/heads/").decode("utf-8", "backslashreplace"))
+    core["branch"] = label.encode("unicode_escape").decode("ascii") if label.isspace() else label
     return core
+
+
+def branch_changed(saved: dict, current: dict) -> bool | None:
+    # Explicit null means detached. A legacy short name cannot establish identity.
+    if "branch_ref" not in saved or not valid_branch_ref(saved["branch_ref"]):
+        return None
+    return saved["branch_ref"] != current["branch_ref"]
+
+
+def compare_snapshot(root: Path, saved: dict | None) -> tuple[dict, list[str], list[str], bool | None]:
+    """Return the current snapshot, file changes, details and drift (None if unknown)."""
+    current = snapshot(root)
+    if saved is None:
+        return current, [], [], None
+
+    metadata = []
+    if saved.get("head") and saved["head"] != current["head"]:
+        metadata.append("提交已变化")
+    branch_drift = branch_changed(saved, current)
+    if branch_drift:
+        metadata.append("分支已变化")
+    if saved.get("index") and saved["index"] != current["index"]:
+        metadata.append("暂存区已变化")
+    oldfiles, newfiles = saved.get("files"), current["files"]
+    changed = []
+    if isinstance(oldfiles, dict):
+        changed = sorted(n for n in set(oldfiles) | set(newfiles) if oldfiles.get(n) != newfiles.get(n))
+
+    drift = bool(metadata or changed)
+    if branch_drift is None:
+        metadata.append("无法确认保存时的分支身份，请重新保存交接并重新记录验证命令。")
+        if not drift:
+            drift = None
+    elif not drift and (not isinstance(oldfiles, dict) or not saved.get("head") or not saved.get("index")
+                        or saved.get("fingerprint") != current["fingerprint"]):
+        metadata.append("快照信息不完整，无法确认是否变化。")
+        drift = None
+    return current, changed, metadata, drift
 
 
 def now() -> str:
@@ -175,10 +263,7 @@ def record(root: Path, args) -> int:
 
 def resume(root: Path) -> int:
     data = load(root)
-    saved = data["snapshot"]
-    current = snapshot(root)
-    oldfiles, newfiles = saved.get("files", {}), current["files"]
-    changed = sorted(n for n in set(oldfiles) | set(newfiles) if oldfiles.get(n) != newfiles.get(n))
+    current, changed, metadata, drift = compare_snapshot(root, data["snapshot"])
     print("# Agent Relay 交接\n")
     print(f"目标（自述，未验证）：{data['goal']}\n下一步（自述，未验证）：{data['next_action']}")
     for title, key in (("已完成（自述，未验证）", "done_claims"), ("阻碍（自述，未验证）", "blockers")):
@@ -188,19 +273,14 @@ def resume(root: Path) -> int:
         if not data.get(key):
             print("- 未提供")
     print(f"\nGit：{current['branch']} @ {current['head'][:12]}")
-    drift = current["fingerprint"] != saved.get("fingerprint")
-    print("相对保存时：" + ("已变化" if drift else "未发现变化"))
-    if saved.get("head") != current["head"]:
-        print("- 提交已变化")
-    if saved.get("branch") != current["branch"]:
-        print("- 分支已变化")
-    if saved.get("index") != current["index"]:
-        print("- 暂存区已变化")
+    print("相对保存时：" + {True: "已变化", False: "未发现变化", None: "无法确认"}[drift])
+    for item in metadata:
+        print(f"- {item}")
     for name in changed:
         print(f"- 文件变化：{name}")
     print("\n命令记录（未重新执行）：")
     for rec in data["records"]:
-        fresh = rec.get("fingerprint") == current["fingerprint"] and not rec.get("changed_during_run")
+        fresh = rec.get("fingerprint") == current["fingerprint"] and rec.get("changed_during_run") is False
         state = "通过" if rec.get("exit_code") == 0 else "失败"
         freshness = "对应当前快照" if fresh else "可能过期或执行期间文件变化"
         print(f"- {shlex.join(rec['command'])}: {state}（退出码 {rec['exit_code']}；{freshness}；{rec['recorded_at']}）")
