@@ -48,8 +48,10 @@ relay ui
 
 ## 测试
 
+向 `main` 提交或更新 PR，以及推送到 `main` 时，GitHub Actions 会在 Windows 和 Ubuntu 上使用 Python 3.12 运行测试。未发现测试时，检查也会失败。可在仓库根目录执行以下命令复跑。
+
 ```bash
-python -m unittest discover -s tests -v
+python -B -m unittest discover -s tests -v
 ```
 
 ## 许可证
