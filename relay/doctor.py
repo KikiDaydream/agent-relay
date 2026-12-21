@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 
-from .cli import DIR, RelayError, load, path_for, repo_root, snapshot, snapshot_fingerprint, valid_branch_ref
+from .cli import DIR, RelayError, load, path_for, print_text, repo_root, snapshot, snapshot_fingerprint, valid_branch_ref
 
 
 def _text(value) -> bool:
@@ -126,9 +126,9 @@ def doctor(root: Path | None = None, as_json: bool = False) -> int:
     if as_json:
         print(json.dumps(report, ensure_ascii=True))
     else:
-        print(f"Agent Relay 诊断 · {root or '未知仓库'}")
-        print(f"Python: {report['python']}")
+        print_text(f"Agent Relay 诊断 · {root or '未知仓库'}")
+        print_text(f"Python: {report['python']}")
         for check in checks:
-            print(f"{check['name']}: {check['status']} — {check['detail']}")
-        print("诊断仅检查当前环境和记录格式，不代表测试已通过。")
+            print_text(f"{check['name']}: {check['status']} — {check['detail']}")
+        print_text("诊断仅检查当前环境和记录格式，不代表测试已通过。")
     return 0 if healthy else 1
