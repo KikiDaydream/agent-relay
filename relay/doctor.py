@@ -62,9 +62,6 @@ def _validate_snapshot(saved: dict) -> None:
 
 
 def _validate_checkpoint(data: dict) -> None:
-    # load checks the version value, but True and 1.0 also compare equal to 1.
-    if type(data["schema_version"]) is not int:
-        raise RelayError("交接记录版本无效。")
     for key in ("goal", "next_action"):
         if not _text(data.get(key)):
             raise RelayError(f"交接记录缺少有效字段：{key}")

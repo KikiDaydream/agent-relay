@@ -1999,6 +1999,27 @@ sys.exit(rc)
         self.assertEqual(broken.stdout, "")
         self.assertIn("第 1 条", broken.stderr)
 
+    def test_checks_require_reports_unreadable_checkpoints_as_errors(self):
+        self.save()
+        path = cli.path_for(self.root)
+        data = json.loads(path.read_bytes())
+        data["records"].append({"command": ["run"], "exit_code": 0, "recorded_at": data["saved_at"],
+                                "fingerprint": data["snapshot"]["fingerprint"], "changed_during_run": False})
+        deep = json.dumps(data["records"])[:-1] + "," + "[" * 3000 + "]" * 3000 + "]"
+        for name, raw in (
+            ("deep", json.dumps(dict(data, records=None)).replace('"records": null', '"records": ' + deep)),
+            ("bool", json.dumps(dict(data, schema_version=True))),
+            ("float", json.dumps(dict(data, schema_version=1.0))),
+        ):
+            with self.subTest(name=name):
+                path.write_bytes(raw.encode())
+                result = self.relay("checks", "--json", "--require", "--", "run")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("交接记录", result.stderr)
+                self.assertEqual(path.read_bytes(), raw.encode())
+
     def test_checks_keep_literal_directory_names_and_argv(self):
         self.save()
         path = self.root / ".agent-relay" / "checkpoint.json"
