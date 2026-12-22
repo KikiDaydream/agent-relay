@@ -2017,8 +2017,25 @@ sys.exit(rc)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertNotIn("Traceback", result.stderr)
-                self.assertIn("交接记录", result.stderr)
+                if name == "deep":
+                    # Some decoders reach record validation before hitting a recursion limit.
+                    self.assertIn(result.stderr.strip(), (
+                        "relay: 交接记录嵌套过深，无法读取。",
+                        "relay: 第 2 条命令记录无效，应为对象。",
+                    ))
+                else:
+                    self.assertIn("不支持的格式或版本", result.stderr)
                 self.assertEqual(path.read_bytes(), raw.encode())
+
+    def test_checks_require_reports_decoder_recursion_as_a_read_error(self):
+        self.save()
+        out, err = StringIO(), StringIO()
+        with patch.object(cli, "repo_root", return_value=self.root), redirect_stdout(out), redirect_stderr(err):
+            with patch.object(cli.json, "loads", side_effect=RecursionError):
+                status = cli.main(["checks", "--json", "--require", "--", "run"])
+        self.assertEqual(status, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue().strip(), "relay: 交接记录嵌套过深，无法读取。")
 
     def test_checks_keep_literal_directory_names_and_argv(self):
         self.save()
