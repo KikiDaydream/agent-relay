@@ -55,19 +55,25 @@ def latest_checks(records: list, current: dict) -> list[dict]:
     return result
 
 
-def checks(root: Path, as_json: bool) -> int:
+def checks(root: Path, as_json: bool, *, required: list[str] | None = None, cwd: str = ".") -> int:
     data = load(root)
     latest = latest_checks(data["records"], snapshot(root))
+    status = 0
+    if required is not None:
+        # Select only after validating the whole history and resolving the last append.
+        latest = [row for row in latest if row["command"] == required and row["cwd"] == cwd]
+        if not latest or latest[0]["exit_code"] != 0 or not latest[0]["current"]:
+            status = 1
     if as_json:
         print(json.dumps({"schema_version": 1, "latest_checks": latest}, ensure_ascii=True, allow_nan=False))
-        return 0
+        return status
 
     lines = ["最近检查（每组最后一条记录，未重新执行）："]
     if not latest:
-        lines.append("- 未记录；测试状态未知")
+        lines.append("- 未找到匹配的检查记录。" if required is not None else "- 未记录；测试状态未知")
     for entry in latest:
         freshness = "对应当前快照" if entry["current"] else "可能过期"
         lines.append(f"- {entry['command']!r}（执行目录 {entry['cwd']!r}；退出码 {entry['exit_code']}；"
                      f"{freshness}；{entry['recorded_at']}）")
     print_text("\n".join(lines))
-    return 0
+    return status

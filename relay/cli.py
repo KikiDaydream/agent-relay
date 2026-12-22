@@ -409,6 +409,11 @@ def parser() -> argparse.ArgumentParser:
     resume_parser.add_argument("--json", action="store_true", help="输出结构化交接数据")
     checks_parser = sub.add_parser("checks", help="按命令参数和执行目录查看最近一次记录")
     checks_parser.add_argument("--json", action="store_true", help="输出结构化的最近检查结果")
+    checks_parser.add_argument("--require", action="store_true",
+                               help="要求指定命令的最近记录成功且对应当前快照，只核对、不执行")
+    checks_parser.add_argument("--here", action="store_true",
+                               help="配合 --require 匹配当前目录，默认匹配仓库根目录")
+    checks_parser.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写要核对的完整命令与参数")
     ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
     ui.add_argument("--port", type=int, default=0, help="本地端口，默认自动选择")
     ui.add_argument("--no-browser", action="store_true", help="只打印地址，不自动打开浏览器")
@@ -752,6 +757,13 @@ def main(argv=None) -> int:
             return record(root, args)
         if args.action == "checks":
             from .checks import checks
+            if args.require:
+                if len(args.command) < 2 or args.command[0] != "--" or not args.command[1]:
+                    raise RelayError("请在 -- 后提供要核对的命令，例如 relay checks --require -- python check.py。")
+                cwd = _here_location(root).relative if args.here else "."
+                return checks(root, as_json=args.json, required=args.command[1:], cwd=cwd)
+            if args.here or args.command:
+                raise RelayError("指定目录或命令时需要 --require。")
             return checks(root, as_json=args.json)
         if args.action == "ui":
             from .ui import serve
