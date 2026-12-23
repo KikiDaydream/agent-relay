@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 
-from .cli import (DIR, RelayError, load, lock_exists, path_for, print_text, repo_root,
+from .cli import (DIR, RelayError, git, load, lock_exists, path_for, print_text, repo_root,
                   snapshot, snapshot_fingerprint, valid_branch_ref, valid_record_command, valid_record_time)
 
 
@@ -106,7 +107,92 @@ def _check_checkpoint(root: Path) -> dict:
     return {"name": "checkpoint", "status": "ok", "detail": str(path)}
 
 
-def doctor(root: Path | None = None, as_json: bool = False) -> int:
+def _checkpoint_spelling(root: Path) -> str:
+    # Git may match rules case-sensitively on a case-insensitive volume.
+    current = root
+    for part in path_for(root).relative_to(root).parts:
+        target = current / part
+        if target.is_symlink():
+            raise RelayError("交接路径不能是符号链接。")
+        if target.exists():
+            names = os.listdir(current)
+            if part not in names:
+                match = next((n for n in names if n.lower() == part and target.samefile(current / n)), None)
+                if match is None:
+                    raise RelayError("无法确认交接路径的大小写。")
+                target = current / match
+        current = target
+    return current.relative_to(root).as_posix()
+
+
+def _tracked_checkpoint(root: Path, target: bytes, entries: list[bytes]) -> bool:
+    if target in entries:
+        return True
+    aliases = [name for name in entries if name.lower() == target.lower()]
+    if aliases and git(root, "config", "--bool", "--default=false", "--get", "core.ignoreCase").strip() == b"true":
+        return True
+    if os.name == "nt":
+        # A deleted index entry can become the generated 8.3 name of either
+        # component on the next save. Do not assume a particular numeric suffix.
+        short = re.compile(rb"(?:\.agent-relay|ag[^./~]*~[1-9][0-9]*)/"
+                           rb"(?:checkpoint\.json|ch[^./~]*~[1-9][0-9]*\.jso)", re.I)
+        for name in entries:
+            if b"~" in name and short.fullmatch(name):
+                folder, file = name.split(b"/")
+                if (b"~" not in folder or len(folder) <= 8) and (b"~" not in file or len(file) <= 12):
+                    aliases.append(name)
+    # One missing alias must not hide a second, confirmed match.
+    unresolved = False
+    path = root / os.fsdecode(target)
+    for name in aliases:
+        other = root / os.fsdecode(name)
+        try:
+            if other.samefile(path):
+                return True
+        except FileNotFoundError:
+            # A name already occupied by another file cannot be generated
+            # for a new checkpoint. A missing index name could reappear.
+            unresolved |= not other.exists()
+        except OSError:
+            unresolved = True
+    if unresolved:
+        raise RelayError("无法确认索引中的交接文件别名。")
+    return False
+
+
+def _check_ignore(root: Path) -> dict:
+    """Ask Git about the checkpoint path even before the first save."""
+    path = path_for(root).relative_to(root).as_posix()
+    check = {"name": "checkpoint_ignore", "status": "error", "state": "unknown",
+             "detail": f"无法确认 Git 是否忽略 {path}。"}
+    try:
+        actual = _checkpoint_spelling(root)
+        # A pathspec may select tracked descendants or miss an alias. Compare
+        # the entire relative name and keep skip-worktree flags for sparse Git.
+        target = os.fsencode(actual)
+        tagged = git(root, "ls-files", "--cached", "-t", "-z").split(b"\0")
+        entries = [row[2:] for row in tagged if row]
+        if _tracked_checkpoint(root, target, entries):
+            check.update(state="tracked", detail=f"Git 已跟踪 {path}，仅添加忽略规则无法停止跟踪。")
+            return check
+        args = ["git", "-C", str(root), "check-ignore", "-q"]
+        if any(name.startswith(target + b"/") for name in entries):
+            # check-ignore treats a former directory as a tracked file. Bypass
+            # the index only if it cannot supply sparse ignore rules.
+            if any(row.startswith(b"S ") for row in tagged):
+                return check
+            args.append("--no-index")
+        result = subprocess.run([*args, "--", actual], capture_output=True)
+        if result.returncode == 0:
+            check.update(status="ok", state="ignored", detail=f"Git 已忽略 {path}。")
+        elif result.returncode == 1:
+            check.update(state="not_ignored", detail=f"Git 未忽略 {path}，请检查 .gitignore 或本地排除规则。")
+    except (OSError, RelayError):
+        pass
+    return check
+
+
+def doctor(root: Path | None = None, as_json: bool = False, *, check_ignore: bool = False) -> int:
     checks = []
     try:
         if root is None:
@@ -122,6 +208,12 @@ def doctor(root: Path | None = None, as_json: bool = False) -> int:
             checks.append(_check_checkpoint(root))
         except (RelayError, OSError, ValueError, TypeError) as exc:
             checks.append({"name": "checkpoint", "status": "error", "detail": str(exc)})
+    if check_ignore:
+        if root is None:
+            checks.append({"name": "checkpoint_ignore", "status": "skipped", "state": "unknown",
+                           "detail": "无法定位仓库，未检查 Git 忽略规则。"})
+        else:
+            checks.append(_check_ignore(root))
     healthy = all(check["status"] != "error" for check in checks)
     report = {"healthy": healthy, "repository": str(root) if root else None, "python": sys.version.split()[0], "checks": checks}
     if as_json:
