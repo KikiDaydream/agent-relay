@@ -26,8 +26,8 @@ class RelayCmdTests(unittest.TestCase):
                      "NODEFAULTCURRENTDIRECTORYINEXEPATH", "ERRORLEVEL"):
             self.env.pop(name, None)
         python_dir = Path(sys.executable).parent
-        git_dir = Path(shutil.which("git.exe")).parent
-        self.env.update(PATH=f"{python_dir};{git_dir}",
+        self.git_dir = Path(shutil.which("git.exe")).parent
+        self.env.update(PATH=f"{python_dir};{self.git_dir}",
                         PATHEXT=".COM;.EXE;.BAT;.CMD", PYTHONIOENCODING="utf-8")
         subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -47,6 +47,45 @@ class RelayCmdTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.cwd / "called.txt").exists())
         self.assertEqual(json.loads(self.checkpoint.read_bytes())["goal"], "目标 & 进度")
+
+    def check_save_and_read(self):
+        with self.subTest(command="invalid save"):
+            error = self.launch("save", "--goal")
+            self.assertFalse(self.checkpoint.exists())
+            self.assertEqual(error.returncode, 2, error.stderr)
+        saved = self.launch("save", "--goal", "目标", "--next", "继续")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertTrue(self.checkpoint.is_file())
+        result = self.launch("read")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)["self_reported"]
+        self.assertEqual((data["goal"], data["next_action"]), ("目标", "继续"))
+
+    def test_quoted_path_prefix_is_not_a_search_directory(self):
+        env = self.root / "my env"
+        venv.EnvBuilder(with_pip=False).create(env)
+        (env / "python.cmd").write_text("@exit /b 0\n", encoding="ascii")
+        # No fallback Python. The quoted prefix and unquoted suffix form one entry.
+        self.env["PATH"] = f'"{env}"\\Scripts;{self.git_dir}'
+        self.check_save_and_read()
+
+    def test_quoted_pathext_does_not_enable_a_wrapper(self):
+        wrapper = self.root / "wrapper"
+        wrapper.mkdir()
+        (wrapper / "python.cmd").write_text("@echo wrapper>called.txt\n@exit /b 0\n", encoding="ascii")
+        self.env["PATH"] = f'{wrapper};{self.env["PATH"]}'
+        self.env["PATHEXT"] = '.COM;.EXE;.BAT;".CMD"'
+        self.check_save_and_read()
+        self.assertFalse((self.cwd / "called.txt").exists())
+
+    def test_wrapper_in_quoted_directory_containing_semicolon(self):
+        wrapper = self.root / "前缀; wrapper"
+        wrapper.mkdir()
+        (wrapper / "python.cmd").write_text('@echo wrapper>called.txt\n@"%REAL_PYTHON%" %*\n', encoding="ascii")
+        self.env["PATH"] = f'"{wrapper}";{self.env["PATH"]}'
+        self.env["REAL_PYTHON"] = sys.executable
+        self.check_save_and_read()
+        self.assertTrue((self.cwd / "called.txt").exists())
 
     def test_uses_first_python_on_path_even_with_another_exe_in_cwd(self):
         env = self.root / "虚拟 环境"
