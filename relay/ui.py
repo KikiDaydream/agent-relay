@@ -7,6 +7,7 @@ import base64
 import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import secrets
 import shlex
@@ -15,6 +16,7 @@ import webbrowser
 
 from .cli import (REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, describe_record_freshness,
                   display_record_cwd, load_versioned, print_text, record_warning, save)
+from .ui_form import FORM_SCRIPT
 
 FORM_LIMIT = 32768
 REVISION_PREFIX = "&revision="
@@ -22,27 +24,7 @@ REQUEST_LIMIT = FORM_LIMIT + len(REVISION_PREFIX) + 64
 FIELDS = {"goal": "任务目标", "next": "下一步", "done": "已完成", "blocker": "阻碍"}
 FORM_ERRORS = (RelayError, OSError, ValueError, KeyError, TypeError)
 
-# Native form submission converts textarea line breaks to CRLF before encoding.
-SIZE_CHECK = r"""
-const form = document.querySelector("form");
-const warning = document.getElementById("size-error");
-form.addEventListener("submit", event => {
-    const fields = new URLSearchParams();
-    for (const [key, value] of new FormData(form)) {
-        if (key !== "revision") fields.append(key, value.replace(/\r\n?|\n/g, "\r\n"));
-    }
-    const size = fields.toString().length;
-    const limit = Number(form.dataset.limit);
-    if (size > limit) {
-        event.preventDefault();
-        warning.textContent = "表单编码后为 " + size + " 字节，超过 " + limit + " 字节。请精简内容后再保存。";
-        warning.hidden = false;
-        warning.scrollIntoView({block: "nearest"});
-    }
-});
-form.addEventListener("input", () => { warning.hidden = true; });
-"""
-SCRIPT_HASH = base64.b64encode(hashlib.sha256(SIZE_CHECK.encode()).digest()).decode()
+SCRIPT_HASH = base64.b64encode(hashlib.sha256(FORM_SCRIPT.encode()).digest()).decode()
 
 
 def esc(value) -> str:
@@ -68,19 +50,23 @@ button,.button{display:inline-block;border:0;border-radius:9px;background:var(--
 """
 
 
-def editor(token: str, revision: str, fields: dict, *, confirm: bool = False) -> str:
+def editor(token: str, revision: str, saved: dict | None, *, draft: dict | None = None, confirm: bool = False) -> str:
+    fields = draft if draft is not None else saved
+    baseline = f' data-saved="{esc(json.dumps(saved))}"' if draft is not None else ""
+
     def textarea(key):
         # HTML discards the first newline immediately after a textarea start tag.
         value = fields[key]
         return ("\n" if value.startswith(("\r", "\n")) else "") + esc(value)
 
-    return f'''<form method="post" action="/save" autocomplete="off" data-limit="{FORM_LIMIT}"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(fields['goal'])}">
+    return f'''<form method="post" action="/save" autocomplete="off" data-limit="{FORM_LIMIT}"{baseline}><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(fields['goal'])}">
 <label for="next">下一步</label><input id="next" name="next" required maxlength="4000" placeholder="例如：检查失败的测试" value="{esc(fields['next'])}">
 <label for="done">已完成 <span class="small">每行一项</span></label><textarea id="done" name="done" maxlength="8000" placeholder="记录已完成的工作">{textarea('done')}</textarea>
 <label for="blocker">阻碍 <span class="small">每行一项</span></label><textarea id="blocker" name="blocker" maxlength="8000" placeholder="记录未解决的问题">{textarea('blocker')}</textarea>
 <div class="notice" id="size-error" role="alert" hidden></div>
-<div class="actions"><button type="submit">{"确认覆盖并保存" if confirm else "保存交接"}</button><span class="small">保存当前工作区快照</span></div></form>
-<script>{SIZE_CHECK}</script>'''
+<div class="actions"><button type="submit">{"确认覆盖并保存" if confirm else "保存交接"}</button><span class="small">保存当前工作区快照</span>
+<span id="unsaved" hidden><span class="pill warn">草稿未保存</span></span></div></form>
+<script>{FORM_SCRIPT}</script>'''
 
 
 def saved_rows(saved: dict) -> str:
@@ -134,7 +120,7 @@ def render(root: Path, token: str | None, *, draft: dict | None = None, error: s
         handoff = saved_rows(saved) if data else '<p class="empty">尚无交接记录。</p>'
     else:
         subtitle = "保存当前任务，让下一位接手者知道从哪里继续。"
-        handoff = editor(token, revision, draft if draft is not None else saved, confirm=bool(comparison))
+        handoff = editor(token, revision, saved, draft=draft, confirm=bool(comparison))
     notice = f'<div class="notice" role="alert">{esc(error)}</div>' if error else ''
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Relay · 任务交接</title><style>{STYLE}</style></head>
 <body><header><div class="brand"><span>◈</span> Agent Relay</div><div class="header-note">本地工作区 · 任务交接</div></header><main>
@@ -261,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
             message = f"{error}暂时无法核对交接记录：{exc}。请保留草稿，恢复后重试。"
             page = (f'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>交接草稿</title><style>{STYLE}</style>'
                     f'<main><div class="notice" role="alert">{esc(message)}</div><h2>你的草稿</h2>'
-                    f'{editor(token, draft["revision"], draft)}</main></html>')
+                    f'{editor(token, draft["revision"], None, draft=draft)}</main></html>')
             return page, 400
 
 
