@@ -15,6 +15,7 @@ import webbrowser
 
 from .cli import (REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, describe_record_freshness,
                   display_record_cwd, load_versioned, print_text, record_warning, save)
+from . import ui_recovery
 
 FORM_LIMIT = 32768
 REVISION_PREFIX = "&revision="
@@ -37,11 +38,11 @@ form.addEventListener("submit", event => {
         event.preventDefault();
         warning.textContent = "表单编码后为 " + size + " 字节，超过 " + limit + " 字节。请精简内容后再保存。";
         warning.hidden = false;
-        warning.scrollIntoView({block: "nearest"});
+        warning.focus();
     }
 });
 form.addEventListener("input", () => { warning.hidden = true; });
-"""
+""" + ui_recovery.SCRIPT
 SCRIPT_HASH = base64.b64encode(hashlib.sha256(SIZE_CHECK.encode()).digest()).decode()
 
 
@@ -63,22 +64,32 @@ input,textarea{width:100%;font:inherit;color:var(--ink);border:1px solid #cbd9dd
 button,.button{display:inline-block;border:0;border-radius:9px;background:var(--teal);color:white;padding:10px 16px;font:inherit;font-weight:700;cursor:pointer;text-decoration:none}.button.secondary{background:#e9f1f1;color:#285b58}
 .actions{display:flex;align-items:center;gap:12px;margin-top:20px;flex-wrap:wrap}.rows{display:grid;gap:12px}.row{border-top:1px solid #edf1f2;padding-top:12px;overflow-wrap:anywhere}.row:first-child{border:0;padding:0}.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
 .label{font-size:12px;color:var(--muted);margin-bottom:3px}.value{font-weight:650}.empty{color:var(--muted);font-size:14px}.list{margin:0;padding-left:20px}.list li{margin:5px 0;overflow-wrap:anywhere}.notice{padding:12px 14px;background:#fff3e2;border:1px solid #f5deb9;border-radius:9px;color:#825313;margin-bottom:20px}.foot{margin-top:22px;color:var(--muted);font-size:12px}
+.recovery a{color:#155b54;font-weight:700}.recovery .actions{margin-top:10px}
+.recovery :focus,#saved-heading:focus,#size-error:focus{outline:2px solid var(--teal);outline-offset:4px}
+form [aria-invalid=true]{border-color:var(--red)}#saved-heading,form :target{scroll-margin-top:32px}
 .saved{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:760px){.grid{grid-template-columns:1fr}.intro{align-items:start;flex-direction:column}header{padding:19px 20px}.header-note{display:none}main{padding:27px 16px 50px}h1{font-size:27px}}
 """
 
 
-def editor(token: str, revision: str, fields: dict, *, confirm: bool = False) -> str:
+def editor(token: str, revision: str, fields: dict, *, confirm: bool = False, invalid: dict | None = None) -> str:
+    def validity(key):
+        if invalid and key in invalid:
+            return f' aria-invalid="true" aria-describedby="error-{key}"'
+        return ""
+
     def textarea(key):
         # HTML discards the first newline immediately after a textarea start tag.
         value = fields[key]
         return ("\n" if value.startswith(("\r", "\n")) else "") + esc(value)
 
-    return f'''<form method="post" action="/save" autocomplete="off" data-limit="{FORM_LIMIT}"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision)}"><label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000" placeholder="例如：修复缓存读取失败" value="{esc(fields['goal'])}">
-<label for="next">下一步</label><input id="next" name="next" required maxlength="4000" placeholder="例如：检查失败的测试" value="{esc(fields['next'])}">
-<label for="done">已完成 <span class="small">每行一项</span></label><textarea id="done" name="done" maxlength="8000" placeholder="记录已完成的工作">{textarea('done')}</textarea>
-<label for="blocker">阻碍 <span class="small">每行一项</span></label><textarea id="blocker" name="blocker" maxlength="8000" placeholder="记录未解决的问题">{textarea('blocker')}</textarea>
-<div class="notice" id="size-error" role="alert" hidden></div>
+    return f'''<div class="notice" id="size-error" role="alert" aria-live="off" aria-labelledby="size-error" tabindex="-1" hidden></div>
+<form method="post" action="/save" autocomplete="off" data-limit="{FORM_LIMIT}">
+<input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="revision" value="{esc(revision)}">
+<label for="goal">任务目标</label><input id="goal" name="goal" required maxlength="4000"{validity('goal')} placeholder="例如：修复缓存读取失败" value="{esc(fields['goal'])}">
+<label for="next">下一步</label><input id="next" name="next" required maxlength="4000"{validity('next')} placeholder="例如：检查失败的测试" value="{esc(fields['next'])}">
+<label for="done">已完成 <span class="small">每行一项</span></label><textarea id="done" name="done" maxlength="8000"{validity('done')} placeholder="记录已完成的工作">{textarea('done')}</textarea>
+<label for="blocker">阻碍 <span class="small">每行一项</span></label><textarea id="blocker" name="blocker" maxlength="8000"{validity('blocker')} placeholder="记录未解决的问题">{textarea('blocker')}</textarea>
 <div class="actions"><button type="submit">{"确认覆盖并保存" if confirm else "保存交接"}</button><span class="small">保存当前工作区快照</span></div></form>
 <script>{SIZE_CHECK}</script>'''
 
@@ -89,7 +100,8 @@ def saved_rows(saved: dict) -> str:
     return f'<div class="rows">{rows}</div>'
 
 
-def render(root: Path, token: str | None, *, draft: dict | None = None, error: str = "") -> str:
+def render(root: Path, token: str | None, *, draft: dict | None = None, error: str = "",
+           invalid: dict | None = None) -> str:
     data, revision = load_versioned(root, required=False)
     current, changed, metadata, drift = compare_snapshot(root, data["snapshot"] if data else None)
     status = '<span class="pill neutral">尚未保存</span>' if not data else (
@@ -128,14 +140,16 @@ def render(root: Path, token: str | None, *, draft: dict | None = None, error: s
             error = "交接已被其他窗口或命令行修改。"
         if data or stale:
             error += "请对照已保存内容编辑草稿。确认保存将用草稿覆盖已保存的四项内容，保留命令记录。"
-            comparison = f'<section class="card"><h2>已保存内容</h2>{saved_rows(saved)}</section>'
+            comparison = (f'<section class="card"><h2 id="saved-heading" tabindex="-1">已保存内容</h2>'
+                          f'{saved_rows(saved)}{ui_recovery.edit_links(FIELDS)}</section>')
     if token is None:
         subtitle = "只读模式 · 查看任务、命令记录和工作区变化"
         handoff = saved_rows(saved) if data else '<p class="empty">尚无交接记录。</p>'
     else:
         subtitle = "保存当前任务，让下一位接手者知道从哪里继续。"
-        handoff = editor(token, revision, draft if draft is not None else saved, confirm=bool(comparison))
-    notice = f'<div class="notice" role="alert">{esc(error)}</div>' if error else ''
+        handoff = editor(token, revision, draft if draft is not None else saved,
+                         confirm=bool(comparison), invalid=invalid)
+    notice = ui_recovery.notice(error, invalid, comparison=bool(comparison)) if error else ""
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Relay · 任务交接</title><style>{STYLE}</style></head>
 <body><header><div class="brand"><span>◈</span> Agent Relay</div><div class="header-note">本地工作区 · 任务交接</div></header><main>
 <div class="intro"><div><div class="eyebrow">WORKSPACE / HANDOFF</div><h1>把工作交接清楚</h1><p class="subtitle">{subtitle}</p></div>{status}</div>
@@ -229,16 +243,11 @@ class Handler(BaseHTTPRequestHandler):
         draft = {key: data.get(key, [""])[0] for key in FIELDS}
         draft["revision"] = revision
         goal, next_action = draft["goal"].strip(), draft["next"].strip()
-        error = ""
         # Only the canonical ASCII revision field is exempt from the original wire budget.
         if len(body) - len(REVISION_PREFIX + revision) > FORM_LIMIT:
-            error = f"表单编码后超过 {FORM_LIMIT} 字节，请精简内容后再保存。"
-        elif not goal or not next_action:
-            error = "请填写任务目标和下一步。"
-        elif len(goal) > 4000 or len(next_action) > 4000 or any(len(draft[k]) > 8000 for k in ("done", "blocker")):
-            error = "任务目标和下一步各限 4000 字，已完成和阻碍各限 8000 字。"
-        if error:
-            return self.draft_response(draft, error)
+            return self.draft_response(draft, f"表单编码后超过 {FORM_LIMIT} 字节，请精简内容后再保存。")
+        if errors := ui_recovery.field_errors(draft, FIELDS):
+            return self.draft_response(draft, f"草稿未保存，上次提交有 {len(errors)} 项需要更正。", errors)
 
         def lines(key):
             return [line.strip() for line in draft[key].splitlines() if line.strip()]
@@ -252,16 +261,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.draft_response(draft, f"保存失败：{exc}。")
         return "", 303
 
-    def draft_response(self, draft: dict, error: str = "") -> tuple[str, int]:
+    def draft_response(self, draft: dict, error: str = "", invalid: dict | None = None) -> tuple[str, int]:
         token = self.server.token
         try:
-            return render(self.server.root, token, draft=draft, error=error), 400 if error else 409
+            return render(self.server.root, token, draft=draft, error=error, invalid=invalid), 400 if error else 409
         except FORM_ERRORS as exc:
             # The same read or snapshot failure may also prevent rendering the dashboard.
             message = f"{error}暂时无法核对交接记录：{exc}。请保留草稿，恢复后重试。"
             page = (f'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>交接草稿</title><style>{STYLE}</style>'
-                    f'<main><div class="notice" role="alert">{esc(message)}</div><h2>你的草稿</h2>'
-                    f'{editor(token, draft["revision"], draft)}</main></html>')
+                    f'<main>{ui_recovery.notice(message, invalid)}<h2>你的草稿</h2>'
+                    f'{editor(token, draft["revision"], draft, invalid=invalid)}</main></html>')
             return page, 400
 
 
