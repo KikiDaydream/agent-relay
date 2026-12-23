@@ -402,6 +402,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--if-revision", action="append", metavar="版本",
                    help="仅在版本与 relay read 的结果一致时保存，missing 表示仅首次创建")
     sub.add_parser("read", help="以 JSON 读取供编辑的任务内容和版本")
+    verify_parser = sub.add_parser("verify", help="按清单只读核对多项检查，不执行命令", allow_abbrev=False)
+    verify_parser.add_argument("manifest", type=Path, help="包含执行目录和完整命令参数的 JSON 清单路径")
+    verify_parser.add_argument("--json", action="store_true", help="输出结构化的逐项核对结果")
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell", allow_abbrev=False)
     r.add_argument("--here", action="store_true", help="在仓库内的当前目录执行，默认在仓库根目录执行")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
@@ -739,6 +742,9 @@ def main(argv=None) -> int:
         root = repo_root()
         if args.action == "read":
             return read(root)
+        if args.action == "verify":
+            from .verify import verify
+            return verify(root, args.manifest, as_json=args.json)
         if args.action == "save":
             revisions = args.if_revision
             if revisions and (len(revisions) != 1 or not REVISION_PATTERN.fullmatch(revisions[0])):
