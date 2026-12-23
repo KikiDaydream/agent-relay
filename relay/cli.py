@@ -424,6 +424,8 @@ def parser() -> argparse.ArgumentParser:
     p = _RelayParser(prog="relay", description="离线保存和检查 Agent 交接记录")
     sub = p.add_subparsers(dest="action", required=True)
     s = sub.add_parser("save", help="保存任务和当前 Git 状态")
+    s.add_argument("--history", choices=("keep", "clear"), action="append",
+                   help="keep 另存本次完整自述（以后删除文字仍会保留），clear 清空已留版本，默认维持原历史")
     s.add_argument("--goal", help="任务目标；首次保存必填")
     s.add_argument("--next", dest="next_action", help="下一步；首次保存必填")
     done = s.add_mutually_exclusive_group()
@@ -438,6 +440,9 @@ def parser() -> argparse.ArgumentParser:
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell", allow_abbrev=False)
     r.add_argument("--here", action="store_true", help="在仓库内的当前目录执行，默认在仓库根目录执行")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
+    history_parser = sub.add_parser("history", help="列出或只读查看明确保留的交接版本", allow_abbrev=False)
+    history_parser.add_argument("version", nargs="?", metavar="版本", help="history 列出的完整版本，省略时只列版本和时间")
+    history_parser.add_argument("--json", action="store_true", help="输出结构化版本信息")
     resume_parser = sub.add_parser("resume", help="显示交接和 Git 状态变化")
     resume_parser.add_argument("--json", action="store_true", help="输出结构化交接数据")
     checks_parser = sub.add_parser("checks", help="按命令参数和执行目录查看最近一次记录")
@@ -472,6 +477,8 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
     if expected_revision in (None, "missing") and not (args.goal and args.next_action) and not path_for(root).exists():
         raise RelayError("首次保存需要 --goal 和 --next。")
     current = snapshot(root)
+    from .history import history_mode, update_history
+    mode = history_mode(root, getattr(args, "history", None))
     with _locked_checkpoint(root) as (previous, revision):
         if expected_revision is not None and revision != expected_revision:
             raise StaleCheckpoint("交接记录已被修改。")
@@ -484,8 +491,9 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
                 "done_claims": args.done if args.done is not None else previous.get("done_claims", []),
                 "blockers": args.blocker if args.blocker is not None else previous.get("blockers", []),
                 "snapshot": current, "records": previous.get("records", [])}
+        notice = update_history(previous, data, mode)
         _write_checkpoint(root, data)
-    print_text(f"交接已保存：{path_for(root)}")
+    print_text(f"交接已保存：{path_for(root)}{notice}")
     return 0
 
 
@@ -781,6 +789,8 @@ def main(argv=None) -> int:
             except StaleCheckpoint as exc:
                 print_text(f"relay: {exc}未保存，请重新运行 relay read，核对并合并后再试。", file=sys.stderr)
                 return 3
+            except RecursionError as exc:
+                raise RelayError("交接记录嵌套过深，无法保存。") from exc
         if args.action == "record":
             return record(root, args)
         if args.action == "checks":
@@ -789,6 +799,9 @@ def main(argv=None) -> int:
         if args.action == "ui":
             from .ui import serve
             return serve(root, args.port, open_browser=not args.no_browser, read_only=args.read_only)
+        if args.action == "history":
+            from .history import history
+            return history(root, args.version, as_json=args.json)
         return resume(root, as_json=args.json)
     except RelayError as exc:
         print_text(f"relay: {exc}", file=sys.stderr)
