@@ -5,6 +5,7 @@ from contextlib import contextmanager, suppress
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -274,15 +275,47 @@ def path_for(root: Path) -> Path:
     return root / DIR / "checkpoint.json"
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    # The decoder has already unescaped the keys. Do not echo private content.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("同一 JSON 对象中有重复字段")
+    return fields
+
+
+def _finite_number(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError("交接记录中的数值必须有限")
+    return number
+
+
+def _check_nesting(value, depth: int = 1) -> None:
+    # The decoder may accept more levels than the indented writer can emit.
+    # Check at load time, before record has launched a command with side effects.
+    if depth > 128:
+        raise RelayError("交接记录嵌套过深，无法读取。")
+    for child in value.values() if isinstance(value, dict) else value:
+        if isinstance(child, (dict, list)):
+            _check_nesting(child, depth + 1)
+
+
 def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
     try:
         raw = path_for(root).read_bytes()
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict) or data.get("schema_version") != VERSION or not isinstance(data.get("snapshot"), dict) or not isinstance(data.get("records"), list):
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields,
+                          parse_constant=_finite_number, parse_float=_finite_number)
+        # True and 1.0 also compare equal to version 1.
+        if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
+                or data["schema_version"] != VERSION or not isinstance(data.get("snapshot"), dict)
+                or not isinstance(data.get("records"), list)):
             raise ValueError("不支持的格式或版本")
+        _check_nesting(data)
         return data, sha(raw)
     except FileNotFoundError:
         return None, "missing"
+    except RecursionError as exc:
+        raise RelayError("交接记录嵌套过深，无法读取。") from exc
     except (OSError, ValueError) as exc:
         raise RelayError(f"交接记录无法读取，未覆盖原文件：{exc}") from exc
 
