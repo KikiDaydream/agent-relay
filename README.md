@@ -48,6 +48,7 @@ relay checks
 | [查看交接和全部历史](#查看交接和全部历史) | `relay resume` |
 | [只看每项检查的最近结果](#只看每项检查的最近结果) | `relay checks` |
 | [打开本地网页](#本地网页界面) | `relay ui` 或 `relay ui --read-only` |
+| [恢复交接草稿](#恢复交接草稿) | `relay restore 版本号`（先预览） |
 | [读取可编辑的任务和版本](#多个客户端编辑同一份交接) | `relay read` |
 | [查阅已保留的交接版本](#查阅已保留的交接版本) | `relay history` 或 `relay history 版本` |
 
@@ -204,6 +205,31 @@ relay save --if-revision "$($draft.revision)" --next "核对回归结果"
 - 参数错误时退出 **2**。`read` 遇到记录无法读取或编辑字段损坏时也退出 **2**，只向标准错误报告，不输出 JSON。
 
 `read` 不扫描工作区，也不输出命令历史。请用 `resume` 查看 Git 变化和命令证据。需要结构化结果时可用 `resume --json`。请勿把另一次调用的内容与 `read` 的版本拼在一起保存。
+
+### 恢复交接草稿
+
+沿用[查阅版本的例子](#查阅已保留的交接版本)，要回到“复现读到旧值”那一步，先在 PowerShell 中选中第一版，核对将写入的四项自述和当前交接文件的 `revision`。预览只读，不扫描工作区，也不创建锁文件。
+
+```powershell
+$versions = (relay history --json | ConvertFrom-Json).versions
+$id = $versions[1].version
+relay restore $id
+```
+
+**恢复会覆盖当前草稿。** 本例会清空已完成列表，恢复阻碍“缺少用例”。已选留的版本全部保留，未选留的“复核回归结果”不会自动归档。若要先保留当前草稿，可用 `relay save --history keep --if-revision 文件版本`，再重新预览。留存也受 20 版上限约束。
+
+确认后，粘贴同一次预览给出的 64 位文件版本。恢复成功后，可用 `read` 核对，再用 `save` 继续编辑。
+
+```powershell
+$revision = Read-Host "粘贴上面预览中的 revision"
+relay restore $id --apply --if-revision $revision
+relay read
+```
+
+- 恢复需要完整的 `h1-…` 历史版本号。写入时两个选项都须完整指定一次，不能用 `missing`。交接文件版本不符时返回 3。其他人保存或追加命令记录后，请先核对最新草稿，再重新预览。
+- 参数错误、版本已淘汰或交接损坏时返回 2。预览和恢复都会检查整份选留历史，并按 `doctor` 的规则检查原交接。旧命令记录缺少必要字段也会阻止恢复。
+- 恢复按 `save` 的规则更新当前 Git 比较基准，不修改代码或暂存区，不执行命令，也不更改已有命令记录。恢复的自述未经验证，不能据此判断当前测试是否通过。
+- 若文件已写入，但恢复确认信息输出失败，命令返回 2，标准错误会提示“交接已保存”。请先用 `relay read` 和 `relay history` 核对，避免直接重试。
 
 ### 只看每项检查的最近结果
 
