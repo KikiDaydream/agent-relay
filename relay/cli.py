@@ -18,6 +18,8 @@ import time
 from datetime import datetime, timezone
 from typing import NamedTuple
 
+from .interruptions import describe_interruption, mark_interruption, valid_interruptions
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -301,7 +303,17 @@ def lock_exists(lock: Path) -> bool:
 
 
 @contextmanager
-def _locked_checkpoint(root: Path, *, read_only: bool = False):
+def _try_checkpoint_mutex():
+    if not _checkpoint_mutex.acquire(blocking=False):
+        raise RelayError("交接锁正在使用。")
+    try:
+        yield
+    finally:
+        _checkpoint_mutex.release()
+
+
+@contextmanager
+def _locked_checkpoint(root: Path, *, read_only: bool = False, blocking: bool = True):
     """Serialize Relay readers and writers, including open files that block replace on Windows."""
     folder = root / DIR
     if folder.is_symlink():
@@ -317,9 +329,9 @@ def _locked_checkpoint(root: Path, *, read_only: bool = False):
         return
     flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT | os.O_APPEND
     if os.name == "posix":
-        # A FIFO swapped in after lstat must not block open. flock still waits for writers.
+        # A FIFO swapped in after lstat must not block open. flock has its own wait mode.
         flags |= os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-    with _checkpoint_mutex:
+    with _checkpoint_mutex if blocking else _try_checkpoint_mutex():
         try:
             fd = os.open(lock, flags, 0o666)
         except OSError as exc:
@@ -329,9 +341,10 @@ def _locked_checkpoint(root: Path, *, read_only: bool = False):
                 raise RelayError("交接锁必须是普通文件。")
             if os.name == "nt":
                 os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
             else:
-                fcntl.flock(fd, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
+                mode = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+                fcntl.flock(fd, mode if blocking else mode | fcntl.LOCK_NB)
             yield _read_checkpoint(root)
         except BaseException:
             # A close error must not hide an interrupt on either side of os.replace.
@@ -559,6 +572,7 @@ def record(root: Path, args) -> int:
             raise RelayError(MISSING_CHECKPOINT)
         if target.is_symlink():
             raise RelayError("交接记录不能是符号链接。")
+        had_records = bool(data["records"])
     # The command itself may use Relay, so hold no lock across either snapshot or execution.
     relative_cwd = here.relative if here else "."
     show_cwd = relative_cwd != "." if here else not Path(".").samefile(root)
@@ -612,8 +626,11 @@ def record(root: Path, args) -> int:
             state = "无法确认结果是否已写入"
         else:
             state = "结果已记录" if recorded else "未记录结果"
+        note = ""
+        if proc is not None and not recorded and had_records:
+            note = mark_interruption(root, expected_revision, command, relative_cwd, proc.returncode, here)
         with suppress(OSError, ValueError):
-            print_text(f"relay: 操作中断。{_command_status(proc)}，{state}。请先核对命令影响和交接记录。", file=sys.stderr)
+            print_text(f"relay: 操作中断。{_command_status(proc)}，{state}。{note}请先核对命令影响和交接记录。", file=sys.stderr)
         raise
     except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
         if proc is None:
@@ -625,7 +642,7 @@ def record(root: Path, args) -> int:
 
 
 def record_freshness(rec: dict, current: dict) -> dict:
-    """Compare the command's end fingerprint independently of the last save and exit code."""
+    """Keep the historical comparison separate from whether the result can still be used."""
     changed = rec.get("changed_during_run")
     if type(changed) is not bool:
         changed = None
@@ -633,13 +650,16 @@ def record_freshness(rec: dict, current: dict) -> dict:
     matches = None
     if all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in (recorded, live)):
         matches = recorded == live
-    return {"current": matches is True and changed is False,
-            "changed_during_run": changed, "fingerprint_matches": matches}
+    return {"current": matches is True and changed is False and "interruptions" not in rec,
+            "changed_during_run": changed, "fingerprint_matches": matches,
+            **({"interruptions": rec["interruptions"]} if "interruptions" in rec else {})}
 
 
 def describe_record_freshness(rec: dict, current: dict) -> str:
     facts = record_freshness(rec, current)
     status = "对应当前快照" if facts["current"] else "可能过期"
+    if "interruptions" in rec:
+        status = describe_interruption(rec)
     during = {False: "执行前后指纹一致", True: "执行前后指纹不同",
               None: "执行前后是否变化未知"}[facts["changed_during_run"]]
     after = {True: "结束指纹与当前匹配", False: "结束指纹与当前不匹配",
@@ -727,6 +747,8 @@ def record_warning(rec: object, number: int) -> str | None:
     changed = rec.get("changed_during_run")
     if changed is not None and not isinstance(changed, bool):
         return f"{label}的变化标记无效（原退出码 {code}），结果可能过期。"
+    if not valid_interruptions(rec):
+        return f"{label}的中断标记无效（原退出码 {code}）。"
     return None
 
 

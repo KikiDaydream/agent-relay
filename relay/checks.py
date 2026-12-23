@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from .cli import RelayError, load, print_text, record_freshness, snapshot
+from .interruptions import describe_interruption, valid_interruptions
 
 
 def _text(value: object) -> bool:
@@ -32,6 +33,8 @@ def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
     changed = record.get("changed_during_run")
     if changed is not None and type(changed) is not bool:
         raise RelayError(f"{label}的执行期间变化标记无效。")
+    if not valid_interruptions(record):
+        raise RelayError(f"{label}的中断标记无效。")
     when = record.get("recorded_at")
     if not _text(when) or not when.strip() or not when.isprintable():
         raise RelayError(f"{label}的记录时间无效。")
@@ -51,7 +54,8 @@ def latest_checks(records: list, current: dict) -> list[dict]:
         facts = record_freshness(record, current)
         result.append({"command": record["command"], "cwd": cwd, "exit_code": record["exit_code"],
                        "recorded_at": record["recorded_at"], "changed_during_run": facts["changed_during_run"],
-                       "current": facts["current"]})
+                       "current": facts["current"],
+                       **({"interruptions": record["interruptions"]} if "interruptions" in record else {})})
     return result
 
 
@@ -67,6 +71,10 @@ def checks(root: Path, as_json: bool) -> int:
         lines.append("- 未记录；测试状态未知")
     for entry in latest:
         freshness = "对应当前快照" if entry["current"] else "可能过期"
+        if "interruptions" in entry:
+            lines.append(f"- {entry['command']!r}（执行目录 {entry['cwd']!r}；{describe_interruption(entry)}；"
+                         f"上次完整记录的退出码 {entry['exit_code']}；{entry['recorded_at']}）")
+            continue
         lines.append(f"- {entry['command']!r}（执行目录 {entry['cwd']!r}；退出码 {entry['exit_code']}；"
                      f"{freshness}；{entry['recorded_at']}）")
     print_text("\n".join(lines))
