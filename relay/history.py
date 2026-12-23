@@ -40,6 +40,10 @@ def _validate_payload(payload: dict) -> None:
             raise RelayError(INVALID)
     except ValueError as exc:
         raise RelayError(INVALID) from exc
+    _validate_fields(fields)
+
+
+def _validate_fields(fields: object) -> None:
     if not isinstance(fields, dict) or fields.keys() != {"goal", "next_action", "done", "blockers"}:
         raise RelayError(INVALID)
     for key in ("goal", "next_action"):
@@ -92,22 +96,29 @@ def history_mode(root: Path, options: list[str] | None) -> str | None:
 
 def update_history(previous: dict, data: dict, mode: str | None) -> str:
     """Stage the history change on the new checkpoint under save's write lock."""
-    if mode is None and "handoff_history" not in previous:
-        return ""
-    if mode == "clear":
-        # Repair may discard a damaged optional field, never an unknown file format.
-        _check_schema(previous)
-        return "\n已清空交接历史。"
-    entries = validate_history(previous)
     if mode is None:
+        if "handoff_history" not in previous:
+            return ""
+        entries = validate_history(previous)
         if entries:
             data["handoff_history"] = entries
             return "\n已保留原交接历史，本次自述未另存为历史版本。"
         return ""
 
-    payload = {"saved_at": data["saved_at"], "nonce": secrets.token_hex(16),
-               "self_reported": {"goal": data["goal"], "next_action": data["next_action"],
-                                 "done": data["done_claims"], "blockers": data["blockers"]}}
+    fields = {"goal": data["goal"], "next_action": data["next_action"],
+              "done": data["done_claims"], "blockers": data["blockers"]}
+    if mode == "clear":
+        # Only the discarded history may be damaged. Check the merged draft so
+        # explicit replacements can repair inherited fields in the same save.
+        _check_schema(previous)
+        try:
+            _validate_fields(fields)
+        except RelayError as exc:
+            raise RelayError("本次自述无效，未保存，也未清空历史。请核对目标、下一步和列表内容。") from exc
+        return "\n已清空交接历史。"
+
+    entries = validate_history(previous)
+    payload = {"saved_at": data["saved_at"], "nonce": secrets.token_hex(16), "self_reported": fields}
     try:
         _validate_payload(payload)
     except RelayError as exc:

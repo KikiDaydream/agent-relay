@@ -492,8 +492,20 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
                 "blockers": args.blocker if args.blocker is not None else previous.get("blockers", []),
                 "snapshot": current, "records": previous.get("records", [])}
         notice = update_history(previous, data, mode)
-        _write_checkpoint(root, data)
-    print_text(f"交接已保存：{path_for(root)}{notice}")
+        try:
+            _write_checkpoint(root, data)
+        except (OSError, ValueError) as exc:
+            if mode is None:
+                raise
+            raise RelayError("交接文件写入失败，未保存。请检查文件和目录。") from exc
+    message = f"交接已保存：{path_for(root)}{notice}"
+    if mode is None:
+        print_text(message)
+    else:
+        try:
+            _write_confirmation(message)
+        except (OSError, ValueError) as exc:
+            raise RelayError("交接已保存，但确认信息输出失败。请先用 relay history 和 relay read 核对，勿直接重试。") from exc
     return 0
 
 
@@ -571,20 +583,24 @@ def _command_status(proc: subprocess.Popen | None) -> str:
     return f"命令已执行（退出码 {proc.returncode}）"
 
 
-def _confirm_record(exit_code: int) -> None:
+def _write_confirmation(message: str) -> None:
     out = sys.stdout
-    message = _stream_text(f"已记录退出码 {exit_code}。", out)
+    message = _stream_text(message, out)
     if out is sys.__stdout__ and isinstance(out, io.TextIOWrapper) and not out.isatty():
         # A failed BufferedWriter.flush() leaves bytes for Python to retry at
         # shutdown, replacing the CLI's exit code with 120. Bypass it for this line.
         out.flush()
-        line = (message + os.linesep).encode(out.encoding, out.errors)
+        line = (message.replace("\n", os.linesep) + os.linesep).encode(out.encoding, out.errors)
         out = out.buffer.raw if isinstance(out.buffer, io.BufferedWriter) else out.buffer
     else:
         line = message + "\n"
     if out is None or out.write(line) != len(line):
         raise OSError("记录确认信息输出不完整。")
     out.flush()
+
+
+def _confirm_record(exit_code: int) -> None:
+    _write_confirmation(f"已记录退出码 {exit_code}。")
 
 
 def record(root: Path, args) -> int:
