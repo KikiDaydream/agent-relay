@@ -1,0 +1,134 @@
+"""Exercise the handoff history boundary without launching Git or a recorded command."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from relay import cli, doctor
+
+
+class HistoryValidationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.path = cli.path_for(root)
+        state = {"branch": "main", "head": "a" * 40, "index": "b" * 64, "files": {}}
+        state["fingerprint"] = cli.snapshot_fingerprint(state)
+        for module in (cli, doctor):
+            self.mock(module, "repo_root").return_value = root
+            self.mock(module, "snapshot").return_value = state
+        self.launch = self.mock(cli.subprocess, "Popen")
+        self.launch.return_value.returncode = 0
+        self.invoke("save", "--history", "keep", "--goal", "old", "--next", "later")
+        self.invoke("save", "--goal", "current")
+        self.data = json.loads(self.path.read_bytes())
+        self.data["records"] = [{"command": ["PRIVATE_ARGV"], "exit_code": 7,
+                                 "recorded_at": self.data["saved_at"], "changed_during_run": False,
+                                 "fingerprint": state["fingerprint"]}]
+
+    def mock(self, target, name):
+        active = patch.object(target, name)
+        self.addCleanup(active.stop)
+        return active.start()
+
+    def invoke(self, *args, expected=0):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cli.main(args), expected, err.getvalue())
+        if expected in (2, 3):
+            self.assertEqual(out.getvalue(), "")
+            self.assertTrue(err.getvalue())
+        self.assertNotIn("PRIVATE_", out.getvalue() + err.getvalue())
+        return out.getvalue()
+
+    def write(self, **changes):
+        raw = json.dumps(dict(self.data, **changes), ensure_ascii=True).encode()
+        self.path.write_bytes(raw)
+        return raw
+
+    def assert_rejected(self, raw):
+        mtime = self.path.stat().st_mtime_ns
+        report = json.loads(self.invoke("doctor", "--json", expected=1))
+        self.assertFalse(report["healthy"])
+        self.assertEqual([item["status"] for item in report["checks"]], ["ok", "error"])
+        for args in (("history", "--json"), ("save", "--next", "changed"),
+                     ("save", "--history", "keep"), ("record", "--", "mock-only")):
+            self.invoke(*args, expected=2)
+            self.launch.assert_not_called()
+            self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), (raw, mtime))
+
+    def test_damaged_history_blocks_record_before_launch_and_fails_doctor(self):
+        entry, = self.data["handoff_history"]
+        cases = {"null": None, "object": {}, "duplicate": [entry, entry], "overflow": [entry] * 21,
+                 "modified": [dict(entry, self_reported=dict(entry["self_reported"], goal="PRIVATE_EDIT"))],
+                 "surrogate": [dict(entry, self_reported=dict(entry["self_reported"], goal="\ud800"))]}
+        for name, bad in cases.items():
+            with self.subTest(history=name):
+                self.assert_rejected(self.write(handoff_history=bad))
+
+    def test_clear_repairs_only_after_matching_the_damaged_file_revision(self):
+        stale = cli.sha(self.write())
+        raw = self.write(handoff_history=[{"PRIVATE_FIELD": "\ud800"}])
+        self.invoke("save", "--history", "clear", "--if-revision", stale, expected=3)
+        self.assertEqual(self.path.read_bytes(), raw)
+        self.invoke("save", "--history", "clear", "--if-revision", cli.sha(raw))
+        repaired = json.loads(self.path.read_bytes())
+        self.assertNotIn("handoff_history", repaired)
+        for key in ("goal", "next_action", "done_claims", "blockers", "records"):
+            self.assertEqual(repaired[key], self.data[key])
+        self.assertTrue(json.loads(self.invoke("doctor", "--json"))["healthy"])
+        self.launch.assert_not_called()
+
+    def test_clear_cannot_coerce_an_unsupported_file_version(self):
+        for version in (True, 1.0, "1", 2):
+            with self.subTest(version=version):
+                raw = self.write(schema_version=version)
+                self.assert_rejected(raw)
+                self.invoke("save", "--history", "clear", "--if-revision", cli.sha(raw), expected=2)
+                self.assertEqual(self.path.read_bytes(), raw)
+        del self.data["handoff_history"]
+        for version in (True, 1.0):
+            raw = self.write(schema_version=version)
+            self.invoke("save", "--history", "clear", expected=2)
+            self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_legacy_and_valid_history_allow_one_append_preserving_earlier_evidence(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                if legacy:
+                    for key in ("handoff_history", "saved_at", "done_claims", "blockers"):
+                        del self.data[key]
+                self.write()
+                self.launch.reset_mock()
+                self.assertTrue(json.loads(self.invoke("doctor", "--json"))["healthy"])
+                self.invoke("record", "--", "mock-only")
+                self.launch.assert_called_once_with(["mock-only"], cwd=self.path.parent.parent)
+                result = json.loads(self.path.read_bytes())
+                self.assertEqual(result["records"][:-1], self.data["records"])
+                self.assertEqual(result["records"][-1]["command"], ["mock-only"])
+                if legacy:
+                    self.assertNotIn("handoff_history", result)
+                else:
+                    self.assertEqual(result["handoff_history"], self.data["handoff_history"])
+
+    def test_even_clear_respects_a_shared_decoder_rejection(self):
+        raw = self.write()[:-1] + b', "broken":'
+        self.path.write_bytes(raw)
+        self.assert_rejected(raw)
+        with patch.object(cli, "_read_checkpoint", wraps=cli._read_checkpoint) as read:
+            self.invoke("save", "--history", "clear", expected=2)
+            read.assert_called_once_with(self.path.parent.parent)
+        self.assertEqual(self.path.read_bytes(), raw)
+
+
+if __name__ == "__main__":
+    unittest.main()

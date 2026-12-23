@@ -598,6 +598,9 @@ def record(root: Path, args) -> int:
     with _locked_checkpoint(root) as (data, expected_revision):
         if data is None:
             raise RelayError(MISSING_CHECKPOINT)
+        if "handoff_history" in data:
+            from .history import validate_history
+            validate_history(data)
         if target.is_symlink():
             raise RelayError("交接记录不能是符号链接。")
     # The command itself may use Relay, so hold no lock across either snapshot or execution.

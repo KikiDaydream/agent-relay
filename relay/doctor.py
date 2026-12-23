@@ -74,6 +74,9 @@ def _validate_checkpoint(data: dict) -> None:
         if not _strings(data.get(key, [])):
             raise RelayError(f"交接记录字段必须为字符串列表：{key}")
     _validate_snapshot(data["snapshot"])
+    if "handoff_history" in data:
+        from .history import validate_history
+        validate_history(data)
     for number, rec in enumerate(data["records"], start=1):
         if not isinstance(rec, dict):
             raise RelayError(f"第 {number} 条命令记录无效。")

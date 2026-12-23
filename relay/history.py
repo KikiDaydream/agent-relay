@@ -7,7 +7,7 @@ import re
 import secrets
 import stat
 
-from .cli import RelayError, load, path_for, print_text, sha
+from .cli import VERSION as CHECKPOINT_VERSION, RelayError, load, path_for, print_text, sha
 
 
 MAX_VERSIONS = 20
@@ -56,9 +56,15 @@ def _too_large(entry: dict) -> bool:
     return len(encoded.encode("utf-8")) > MAX_BYTES
 
 
-def _entries(data: dict) -> list[dict]:
-    if data and type(data.get("schema_version")) is not int:
-        raise RelayError(INVALID)
+def _check_schema(data: dict) -> None:
+    # An empty dict represents the first save. True and 1.0 compare equal to 1.
+    if data and (type(data.get("schema_version")) is not int or data["schema_version"] != CHECKPOINT_VERSION):
+        raise RelayError("交接记录版本无效，无法处理交接历史。")
+
+
+def validate_history(data: dict) -> list[dict]:
+    """Check the retained entries in the caller's already decoded checkpoint."""
+    _check_schema(data)
     entries = data.get("handoff_history", [])
     if not isinstance(entries, list) or len(entries) > MAX_VERSIONS:
         raise RelayError(INVALID)
@@ -89,8 +95,10 @@ def update_history(previous: dict, data: dict, mode: str | None) -> str:
     if mode is None and "handoff_history" not in previous:
         return ""
     if mode == "clear":
+        # Repair may discard a damaged optional field, never an unknown file format.
+        _check_schema(previous)
         return "\n已清空交接历史。"
-    entries = _entries(previous)
+    entries = validate_history(previous)
     if mode is None:
         if entries:
             data["handoff_history"] = entries
@@ -136,7 +144,7 @@ def load_history(root: Path) -> list[dict]:
         raise RelayError(INVALID) from exc
     if data is None:
         return []
-    return _entries(data)
+    return validate_history(data)
 
 
 def resolve_version(entries: list[dict], version: str) -> dict:
