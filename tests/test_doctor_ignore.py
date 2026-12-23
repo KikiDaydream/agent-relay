@@ -121,9 +121,52 @@ class IgnoreTests(unittest.TestCase):
 
     def test_git_error_is_not_evidence_of_exclusion(self):
         failure = subprocess.CompletedProcess([], 128, b"", b"")
-        with patch.object(doctor.subprocess, "run", return_value=failure):
-            check = doctor._check_ignore(self.root)
-        self.assertEqual((check["status"], check["state"]), ("error", "unknown"))
+        success = subprocess.CompletedProcess([], 0, b"", b"")
+        for sequence in ([failure], [success, failure]):
+            with patch.object(doctor.subprocess, "run", side_effect=sequence):
+                check = doctor._check_ignore(self.root)
+            self.assertEqual((check["status"], check["state"]), ("error", "unknown"))
+
+    def test_sparse_checkout_uses_the_index_ignore_rules(self):
+        (self.root / ".gitignore").write_text("!/.agent-relay/checkpoint.json\n", encoding="utf-8")
+        (self.root / "visible").touch()
+        self.git("add", ".gitignore", "visible")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "rules")
+        (self.root / ".git/info").mkdir(exist_ok=True)
+        (self.root / ".git/info/exclude").write_text("/.agent-relay/*\n", encoding="utf-8")
+        self.git("sparse-checkout", "set", "--no-cone", "/visible", "/.agent-relay/")
+        self.assertFalse((self.root / ".gitignore").exists())
+        self.check_ignore("not_ignored")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        self.check_ignore("not_ignored")
+        self.git("add", "-A")
+        self.assertIn(CHECKPOINT.encode(), self.git("ls-files", "-z").split(b"\0"))
+
+    def test_directory_spelling_when_git_and_disk_disagree(self):
+        (self.root / ".Agent-Relay").mkdir()
+        if not (self.root / ".agent-relay").exists():
+            self.skipTest("case-sensitive filesystem")
+        self.git("config", "core.ignoreCase", "false")
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        self.check_ignore("not_ignored")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        self.check_ignore("not_ignored")
+        self.git("add", "-A")
+        self.assertIn(b".Agent-Relay/checkpoint.json", self.git("ls-files", "-z").split(b"\0"))
+
+    def test_missing_index_alias_does_not_get_an_all_clear(self):
+        (self.root / ".agent-relay").mkdir()
+        upper = self.root / ".agent-relay/CHECKPOINT.JSON"
+        upper.write_text("old", encoding="utf-8")
+        if not (self.root / CHECKPOINT).exists():
+            self.skipTest("case-sensitive filesystem")
+        self.git("config", "core.ignoreCase", "false")
+        self.git("add", "-f", "--", ".agent-relay/CHECKPOINT.JSON")
+        upper.unlink()
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        self.check_ignore("unknown")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        self.check_ignore("tracked")
 
     def test_outside_repository_skips_ignore_check(self):
         with tempfile.TemporaryDirectory() as outside:

@@ -107,25 +107,35 @@ def _check_checkpoint(root: Path) -> dict:
     return {"name": "checkpoint", "status": "ok", "detail": str(path)}
 
 
-def _tracked_checkpoint(root: Path, path: str) -> bool:
-    # A pathspec could also select tracked descendants, or miss a case alias.
-    target = path.encode("ascii")
-    entries = git(root, "ls-files", "--cached", "-z").split(b"\0")
+def _checkpoint_spelling(root: Path) -> str:
+    # Git may match rules case-sensitively on a case-insensitive volume.
+    current = root
+    for part in path_for(root).relative_to(root).parts:
+        target = current / part
+        if target.is_symlink():
+            raise RelayError("交接路径不能是符号链接。")
+        if target.exists():
+            names = os.listdir(current)
+            if part not in names:
+                match = next((n for n in names if n.lower() == part and target.samefile(current / n)), None)
+                if match is None:
+                    raise RelayError("无法确认交接路径的大小写。")
+                target = current / match
+        current = target
+    return current.relative_to(root).as_posix()
+
+
+def _tracked_checkpoint(root: Path, target: bytes, entries: list[bytes]) -> bool:
     if target in entries:
         return True
-    aliases = [name for name in entries if name.lower() == target]
+    aliases = [name for name in entries if name.lower() == target.lower()]
     if not aliases:
         return False
     if git(root, "config", "--bool", "--default=false", "--get", "core.ignoreCase").strip() == b"true":
         return True
-    # A copied repository can retain a setting from a case-sensitive volume.
-    for name in aliases:
-        try:
-            if (root / path).samefile(root / os.fsdecode(name)):
-                return True
-        except FileNotFoundError:
-            continue
-    return False
+    # A missing alias cannot be compared until the file exists. Let the caller
+    # report unknown instead of giving an all-clear before the first save.
+    return any((root / os.fsdecode(target)).samefile(root / os.fsdecode(name)) for name in aliases)
 
 
 def _check_ignore(root: Path) -> dict:
@@ -134,11 +144,23 @@ def _check_ignore(root: Path) -> dict:
     check = {"name": "checkpoint_ignore", "status": "error", "state": "unknown",
              "detail": f"无法确认 Git 是否忽略 {path}。"}
     try:
-        if _tracked_checkpoint(root, path):
+        actual = _checkpoint_spelling(root)
+        # A pathspec may select tracked descendants or miss an alias. Compare
+        # the entire relative name and keep skip-worktree flags for sparse Git.
+        target = os.fsencode(actual)
+        tagged = git(root, "ls-files", "--cached", "-t", "-z").split(b"\0")
+        entries = [row[2:] for row in tagged if row]
+        if _tracked_checkpoint(root, target, entries):
             check.update(state="tracked", detail=f"Git 已跟踪 {path}，仅添加忽略规则无法停止跟踪。")
             return check
-        result = subprocess.run(["git", "-C", str(root), "check-ignore", "--no-index", "-q", "--", path],
-                                capture_output=True)
+        args = ["git", "-C", str(root), "check-ignore", "-q"]
+        if any(name.startswith(target + b"/") for name in entries):
+            # check-ignore treats a former directory as a tracked file. Bypass
+            # the index only if it cannot supply sparse ignore rules.
+            if any(row.startswith(b"S ") for row in tagged):
+                return check
+            args.append("--no-index")
+        result = subprocess.run([*args, "--", actual], capture_output=True)
         if result.returncode == 0:
             check.update(status="ok", state="ignored", detail=f"Git 已忽略 {path}。")
         elif result.returncode == 1:
