@@ -213,13 +213,17 @@ relay checks --json
 python -B -m unittest discover -s tests -v
 ```
 
-可选的浏览器回归测试使用 Playwright 和临时浏览器配置，检查双标签页保存、后退、超限和写锁失败后更正重提的实际输入与交接文件。可在独立测试环境中运行：
+同一工作流还在独立的 Ubuntu 作业中用 Playwright 和预装的 Chrome 运行 `tests/browser_history.py`，检查双标签页保存、后退、超限和写锁失败后更正重提的实际输入与交接文件。上面的单元测试命令无需浏览器或 Playwright。
+
+在本地可选用独立测试环境复跑浏览器检查。已有 Chrome 时，将 `RELAY_BROWSER` 设为其可执行文件路径即可省略第二步。
 
 ```bash
-python -m pip install playwright
+python -m pip install playwright==1.66.1
 python -m playwright install chromium
-python -B -m unittest discover -s tests -p browser_history.py -v
+python -B -u tests/run_browser_history.py
 ```
+
+该入口发现并运行文件中的所有用例，要求现有六项逐一通过。缺少依赖、未发现用例、必测项被跳过或任一测试失败都会返回非零退出码。重命名必测项时请同步更新入口中的 `REQUIRED`。
 
 也可以将环境变量 `RELAY_BROWSER` 设为本机 Chromium 或 Edge 的可执行文件路径，或在执行 `python -m playwright install firefox` 后设为 `firefox`。输出中的 `pageshow.persisted=True` 表示浏览器直接恢复了缓存页面，是否命中缓存由浏览器决定。
 
