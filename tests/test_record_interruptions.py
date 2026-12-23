@@ -149,6 +149,29 @@ class InterruptionTests(unittest.TestCase):
         self.assertFalse(any("interruptions" in item for item in records))
         self.assertTrue(latest_checks(records, self.snapshot)[0]["current"])
 
+    def test_empty_preflight_rechecks_for_a_concurrent_first_success(self):
+        empty = dict(self.original, records=[])
+        for cwd in (".", "pkg"):
+            with self.subTest(cwd=cwd):
+                self.path.write_text(json.dumps(empty), encoding="utf-8")
+                winner = dict(self.original, records=[dict(self.entry, cwd=cwd)])
+
+                def write_first_result():
+                    with cli._locked_checkpoint(self.root) as (data, _):
+                        self.assertEqual(data["records"], [])
+                        cli._write_checkpoint(self.root, winner)
+                    raise self.interrupt
+
+                child = Mock(returncode=7)
+                child.wait.side_effect = write_first_result
+                errors = self.run_interrupted(child)
+                self.assertIn("退出码 7", errors)
+                self.assertIn("交接版本已变化", errors)
+                self.assertIn("另一次运行的成功", errors)
+                self.assertIn("请勿沿用旧结果", errors)
+                self.assertIn("确认安全后再决定是否重录", errors)
+                self.assertEqual(cli.load(self.root), winner)
+
     def test_concurrent_checkpoint_wins_and_write_errors_do_not_mask_interrupt(self):
         newer = dict(self.original, goal="concurrent save")
         raw = json.dumps(newer).encode()
@@ -167,6 +190,8 @@ class InterruptionTests(unittest.TestCase):
             with patch.object(cli, "_write_checkpoint", side_effect=error):
                 errors = self.run_interrupted(child)
             self.assertIn("无法确认中断标记是否已写入", errors)
+            self.assertIn("请勿沿用旧结果", errors)
+            self.assertIn("确认安全后再决定是否重录", errors)
             self.assertIn(str(error), errors)
             self.assertEqual(self.path.read_bytes(), raw)
 
@@ -179,6 +204,7 @@ class InterruptionTests(unittest.TestCase):
                                     capture_output=True, text=True, encoding="utf-8", timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("无法确认中断标记是否已写入"), 2)
+        self.assertEqual(result.stdout.count("请勿沿用旧结果"), 2)
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_invalid_annotations_fail_even_when_superseded(self):
@@ -191,6 +217,39 @@ class InterruptionTests(unittest.TestCase):
 
 
 class NewSessionTests(unittest.TestCase):
+    def test_doctor_checks_interruptions_even_after_another_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(*args, status=0):
+                proc = subprocess.run(args, cwd=tmp, env=child_env(), capture_output=True, text=True,
+                                      encoding="utf-8", timeout=15)
+                self.assertEqual(proc.returncode, status, (proc.stdout, proc.stderr))
+                return proc.stdout
+
+            run("git", "init", "-q")
+            run("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "--allow-empty", "-qm", "initial")
+            relay = [sys.executable, "-B", "-m", "relay"]
+            record = [*relay, "record", "--", sys.executable, "-B", "-c", "pass"]
+            run(*relay, "save", "--goal", "test", "--next", "check")
+            run(*record)
+            path = cli.path_for(Path(tmp))
+            data = json.loads(path.read_bytes())
+            data["records"][0]["interruptions"] = []
+            path.write_text(json.dumps(data), encoding="utf-8")
+            run(*record)
+            before = path.read_bytes(), path.stat().st_mtime_ns
+            report = json.loads(run(*relay, "doctor", "--json", status=1))
+            self.assertFalse(report["healthy"])
+            checkpoint = next(item for item in report["checks"] if item["name"] == "checkpoint")
+            self.assertEqual(checkpoint["status"], "error")
+            self.assertIn("第 1 条命令记录的中断标记无效", checkpoint["detail"])
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+            data = json.loads(path.read_bytes())
+            data["records"][0]["interruptions"] = [{"interrupted_at": cli.now(), "observed_exit_code": None}]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertTrue(json.loads(run(*relay, "doctor", "--json"))["healthy"])
+
     def test_real_same_argv_in_subdirectory_and_independent_readers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

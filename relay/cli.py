@@ -627,10 +627,14 @@ def record(root: Path, args) -> int:
         else:
             state = "结果已记录" if recorded else "未记录结果"
         note = ""
-        if proc is not None and not recorded and had_records:
+        # Preflight cannot rule out a concurrent first result. Only inside
+        # the writer (recorded is None) have we rechecked that same revision
+        # under lock, so an empty history then needs no further lock attempt.
+        if proc is not None and (recorded is False or (recorded is None and had_records)):
             note = mark_interruption(root, expected_revision, command, relative_cwd, proc.returncode, here)
         with suppress(OSError, ValueError):
-            print_text(f"relay: 操作中断。{_command_status(proc)}，{state}。{note}请先核对命令影响和交接记录。", file=sys.stderr)
+            print_text(f"relay: 操作中断。{_command_status(proc)}，{state}。{note}"
+                       "请先核对命令影响和交接记录，确认安全后再决定是否重录。", file=sys.stderr)
         raise
     except (RelayError, OSError, ValueError, KeyError, TypeError) as exc:
         if proc is None:

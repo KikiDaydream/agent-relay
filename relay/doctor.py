@@ -10,6 +10,7 @@ import sys
 
 from .cli import (DIR, RelayError, load, lock_exists, path_for, print_text, repo_root,
                   snapshot, snapshot_fingerprint, valid_branch_ref, valid_record_command, valid_record_time)
+from .interruptions import valid_interruptions
 
 
 def _text(value) -> bool:
@@ -83,6 +84,8 @@ def _validate_checkpoint(data: dict) -> None:
             raise RelayError(f"第 {number} 条命令的退出码或变化标记无效。")
         if not _sha256(rec.get("fingerprint")) or not valid_record_time(rec.get("recorded_at")):
             raise RelayError(f"第 {number} 条命令的指纹或记录时间无效。")
+        if not valid_interruptions(rec):
+            raise RelayError(f"第 {number} 条命令记录的中断标记无效。")
         duration = rec.get("duration_seconds", 0)
         if type(duration) not in (int, float) or not 0 <= duration < math.inf:
             raise RelayError(f"第 {number} 条命令的耗时无效。")
