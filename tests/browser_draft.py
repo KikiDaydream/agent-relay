@@ -35,6 +35,134 @@ class DraftGuardTests(RelayTestCase):
         else:
             dialog.accept()
 
+    def check_modified_save(self, modifier, *, conflict):
+        self.relay("save", "--goal", "Task", "--next", "Initial")
+        tab = self.tab
+        tab.goto(self.url)
+        tab.locator("#next").fill("My draft")
+        tab.locator("#done").fill("First\nSecond")
+        if conflict:
+            other = tab.context.new_page()
+            other.goto(self.url)
+            other.locator("#next").fill("Other tab")
+            self.assertEqual(submit(other), 303)
+            other.close()
+        else:
+            tab.locator("#goal").fill("   ")
+        checkpoint = path_for(self.root)
+        before = checkpoint.read_bytes()
+        tab.bring_to_front()
+        button = tab.locator("button[type=submit]")
+        if self.browser.browser_type.name == "chromium":
+            with tab.context.expect_page() as opened:
+                button.click(modifiers=[modifier])
+            response = opened.value
+        else:
+            # Firefox submits in the original tab even with these modifiers.
+            button.click(modifiers=[modifier])
+            response = tab
+        message = "交接已被其他窗口" if conflict else "请填写任务目标和下一步"
+        self.assertIn(message, response.get_by_role("alert").inner_text())
+        self.assertEqual(self.dialogs, [])
+        if response != tab:
+            response.close()
+            tab.bring_to_front()
+            self.assertEqual(tab.url, self.url)
+
+        # Do not type again: an input event would mask a leaked save exemption.
+        self.stay = True
+        for count in (1, 2):
+            if modifier == "Shift" and response != tab:
+                with tab.expect_event("dialog", timeout=5000):
+                    tab.evaluate("setTimeout(() => location.reload(), 0)")
+            else:
+                tab.get_by_text("刷新状态").click()
+            self.assertEqual(self.dialogs, ["beforeunload"] * count)
+            self.assertEqual(tab.locator("#next").input_value(), "My draft")
+            self.assertEqual(tab.locator("#done").input_value(), "First\nSecond")
+            self.assertEqual(checkpoint.read_bytes(), before)
+
+    def test_ctrl_save_conflict(self):
+        self.check_modified_save("Control", conflict=True)
+
+    def test_shift_save_conflict(self):
+        self.check_modified_save("Shift", conflict=True)
+
+    def test_ctrl_save_validation_error(self):
+        self.check_modified_save("Control", conflict=False)
+
+    def test_cancelled_save_navigation_keeps_close_guard(self):
+        tab = self.tab
+        tab.goto(self.url)
+        tab.locator("#goal").fill("Task")
+        tab.locator("#next").fill("Unsaved")
+        tab.evaluate("""window.navigation.addEventListener("navigate", event => {
+            event.preventDefault();
+            window.cancelled = event.defaultPrevented;
+        }, {once: true})""")
+        # Wait for cancellation, since the navigation will never finish.
+        tab.locator("button[type=submit]").click(no_wait_after=True)
+        tab.wait_for_function("window.cancelled")
+        self.stay = True
+        # Closing the tab does not start a second navigation to clear stale state.
+        with tab.expect_event("dialog", timeout=5000):
+            tab.close(run_before_unload=True)
+        self.assertEqual(self.dialogs, ["beforeunload"])
+        self.assertEqual(tab.locator("#next").input_value(), "Unsaved")
+        self.assertFalse(path_for(self.root).exists())
+
+    def test_keyboard_save_does_not_prompt(self):
+        tab = self.tab
+        tab.goto(self.url)
+        tab.locator("#goal").fill("Task")
+        tab.locator("#next").fill("Keyboard")
+        with tab.expect_response(lambda r: r.request.method == "POST") as response:
+            tab.locator("#next").press("Enter")
+        self.assertEqual(response.value.status, 303)
+        tab.wait_for_load_state()
+        self.assertEqual(self.dialogs, [])
+        self.assertEqual(json.loads(path_for(self.root).read_bytes())["next_action"], "Keyboard")
+
+    def check_unknown_baseline(self, *, malformed=False):
+        self.relay("save", "--goal", "Original", "--next", "Initial")
+        tab = self.tab
+        errors, posts = [], []
+        tab.on("pageerror", lambda error: errors.append(error.name))
+        tab.on("request", lambda req: posts.append(req.method) if req.method == "POST" else None)
+        tab.goto(self.url)
+        tab.locator("#next").fill("My draft")
+        checkpoint = path_for(self.root)
+        if malformed:
+            # Simulate a malformed attribute independently of server validation.
+            def break_baseline(route):
+                response = route.fetch()
+                route.fulfill(response=response, body=response.text().replace('data-saved="', 'data-saved="!'))
+
+            tab.route("**/save", break_baseline)
+            self.relay("save", "--goal", "Updated")
+        else:
+            checkpoint.write_bytes(checkpoint.read_bytes().replace(b'"Original"', b'1e400'))
+        before = checkpoint.read_bytes()
+        self.assertEqual(submit(tab), 409)
+        self.stay = True
+        tab.get_by_text("刷新状态").click()
+        self.assertEqual(self.dialogs, ["beforeunload"])
+        self.assertTrue(tab.locator("#unsaved").is_visible())
+        self.assertEqual(tab.locator("#next").input_value(), "My draft")
+        tab.locator("#next").fill("超" * 3900)
+        tab.locator("button[type=submit]").click()
+        self.assertEqual(posts, ["POST"])
+        self.assertTrue(tab.locator("#size-error").is_visible())
+        self.assertEqual(tab.locator("#next").input_value(), "超" * 3900)
+        self.assertEqual(checkpoint.read_bytes(), before)
+        self.assertEqual(errors, [])
+
+    def test_nonfinite_saved_goal(self):
+        self.check_unknown_baseline()
+
+    def test_malformed_comparison_attribute(self):
+        self.check_unknown_baseline(malformed=True)
+
     def test_cancel_refresh_then_review_repeated_conflict_and_save(self):
         self.relay("save", "--goal", "Task", "--next", "Initial")
         tab = self.tab

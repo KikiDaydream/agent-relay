@@ -5,24 +5,43 @@ const form = document.querySelector("form");
 const warning = document.getElementById("size-error");
 const unsaved = document.getElementById("unsaved");
 const fields = Array.from(form.querySelectorAll("input:not([type=hidden]), textarea"));
-// Error and conflict pages put the draft in the controls. Compare with the
-// saved handoff instead, or keep guarding if it could not be read.
-const saved = form.hasAttribute("data-saved") ? JSON.parse(form.dataset.saved)
-    : Object.fromEntries(fields.map(field => [field.name, field.value]));
-let submission = null;
+// Error and conflict pages put the draft in the controls. An unreadable
+// comparison must not disable either the leave guard or the size check.
+function savedFields() {
+    if (!form.hasAttribute("data-saved")) {
+        return Object.fromEntries(fields.map(field => [field.name, field.value]));
+    }
+    try {
+        return JSON.parse(form.dataset.saved);
+    } catch {
+        return null;
+    }
+}
+const saved = savedFields();
+
+// A submit can target another tab or a download. Only a POST navigation of
+// this window can exempt a save, never the submit event on its own.
+let saveNavigation = null;
+window.navigation?.addEventListener("navigate", event => {
+    const source = event.sourceElement;
+    const fromEditor = source === form || source?.form === form;
+    saveNavigation = event.isTrusted && fromEditor && event.formData
+        && event.destination.url === form.action ? event : null;
+});
+for (const type of ["navigatesuccess", "navigateerror"]) {
+    window.navigation?.addEventListener(type, () => { saveNavigation = null; });
+}
 
 function confirmLeave(event) {
-    // Only the native save navigation gets a pass. A cancelled submit or a
-    // second attempt to leave the same document must still protect the draft.
-    const saving = submission && !submission.defaultPrevented;
-    submission = null;
-    if (saving) return;
+    const save = saveNavigation;
+    saveNavigation = null;
+    if (save && !save.defaultPrevented && !save.signal.aborted) return;
     event.preventDefault();
     event.returnValue = true;
 }
 
 function updateDraft() {
-    submission = null;
+    saveNavigation = null;
     const dirty = !saved || fields.some(field => {
         const value = saved[field.name];
         return typeof value !== "string" || field.value !== value.replace(/\r\n?/g, "\n");
@@ -52,8 +71,6 @@ form.addEventListener("submit", event => {
         warning.textContent = "表单编码后为 " + size + " 字节，超过 " + limit + " 字节。请精简内容后再保存。";
         warning.hidden = false;
         warning.scrollIntoView({block: "nearest"});
-    } else if (event.isTrusted) {
-        submission = event;
     }
 });
 """

@@ -52,7 +52,11 @@ button,.button{display:inline-block;border:0;border-radius:9px;background:var(--
 
 def editor(token: str, revision: str, saved: dict | None, *, draft: dict | None = None, confirm: bool = False) -> str:
     fields = draft if draft is not None else saved
-    baseline = f' data-saved="{esc(json.dumps(saved))}"' if draft is not None else ""
+    baseline = ""
+    if draft is not None:
+        # A damaged checkpoint can contain non-text values, including infinities.
+        known = saved if saved and all(isinstance(saved.get(key), str) for key in FIELDS) else None
+        baseline = f' data-saved="{esc(json.dumps(known, allow_nan=False))}"'
 
     def textarea(key):
         # HTML discards the first newline immediately after a textarea start tag.
