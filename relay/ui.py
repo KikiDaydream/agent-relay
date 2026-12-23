@@ -13,6 +13,7 @@ import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
+from . import ui_history
 from .cli import (REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, describe_record_freshness,
                   display_record_cwd, load_versioned, print_text, record_warning, save)
 
@@ -96,20 +97,28 @@ def render(root: Path, token: str | None, *, draft: dict | None = None, error: s
         '<span class="pill warn">无法确认快照</span>' if drift is None else
         '<span class="pill warn">工作区已变化</span>' if drift else '<span class="pill ok">快照一致</span>')
     old_records = data.get("records", []) if data else []
+    commands = {}
     history = []
     for offset, rec in enumerate(reversed(old_records)):
-        if warning := record_warning(rec, len(old_records) - offset):
+        number = len(old_records) - offset
+        if warning := record_warning(rec, number):
             history.append(f'<div class="row"><div class="notice">{esc(warning)}</div></div>')
             continue
         code = rec.get("exit_code", "未知")
         badge = '<span class="pill ok">退出码 0</span>' if code == 0 else f'<span class="pill bad">退出码 {esc(code)}</span>'
         freshness = describe_record_freshness(rec, current)
+        attributes = ui_history.search_attributes(rec, number, commands)
+        # Preserve literal CR in the DOM instead of parsing it as LF.
+        command = esc(shlex.join(rec["command"])).replace("\r", "&#13;")
         history.append(
             f'<div class="row"><div class="card-head">{badge}<span class="small">{esc(freshness)}</span></div>'
-            f'<div class="mono">{esc(shlex.join(rec.get("command", [])))}</div>'
+            f'<div class="mono"{attributes}>{command}</div>'
             f'<div class="mono" style="white-space:pre-wrap">执行目录：{esc(display_record_cwd(rec))}</div>'
             f'<div class="small">{esc(rec.get("recorded_at", ""))}</div></div>')
     records_html = ''.join(history) or '<p class="empty">还没有命令记录。使用 relay record 执行并记录验证命令。</p>'
+    records_html = f'<div class="rows" id="history-rows">{records_html}</div>'
+    if len(history) > 1:
+        records_html = ui_history.CONTROLS + records_html + f'<script type="module">{ui_history.SCRIPT}</script>'
     files_html = ''.join(f'<li class="mono">{esc(name)}</li>' for name in changed)
     details = ''.join(f'<li>{esc(item)}</li>' for item in metadata) + files_html
     detail_html = f'<ul class="list">{details}</ul>' if details else '<p class="empty">' + ("保存后可在这里查看变化。" if not data else "没有发现文件、分支或暂存区变化。") + '</p>'
@@ -136,12 +145,12 @@ def render(root: Path, token: str | None, *, draft: dict | None = None, error: s
         subtitle = "保存当前任务，让下一位接手者知道从哪里继续。"
         handoff = editor(token, revision, draft if draft is not None else saved, confirm=bool(comparison))
     notice = f'<div class="notice" role="alert">{esc(error)}</div>' if error else ''
-    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Relay · 任务交接</title><style>{STYLE}</style></head>
+    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Relay · 任务交接</title><style>{STYLE}{ui_history.STYLE}</style></head>
 <body><header><div class="brand"><span>◈</span> Agent Relay</div><div class="header-note">本地工作区 · 任务交接</div></header><main>
 <div class="intro"><div><div class="eyebrow">WORKSPACE / HANDOFF</div><h1>把工作交接清楚</h1><p class="subtitle">{subtitle}</p></div>{status}</div>
 {notice}<div class="grid"><div class="stack"><section class="card"><div class="card-head"><div><h2>{"你的草稿" if draft else "任务交接"}</h2><div class="small">以下内容由填写者提供，尚未独立验证</div></div><span class="pill neutral">自述</span></div>
 {handoff}</section>
-<section class="card"><div class="card-head"><div><h2>命令记录</h2><div class="small">实际执行时的退出码；不会自动重新运行</div></div><span class="pill neutral">{len(old_records)} 条</span></div><div class="rows">{records_html}</div></section></div>
+<section class="card"><div class="card-head"><div><h2>命令记录</h2><div class="small">实际执行时的退出码；不会自动重新运行</div></div><span class="pill neutral">{len(old_records)} 条</span></div>{records_html}</section></div>
 <div class="stack">{comparison}<section class="card"><div class="card-head"><div><h2>工作区状态</h2><div class="small">与上次保存的快照比较</div></div>{status}</div><div class="rows"><div class="row"><div class="label">仓库</div><div class="value">{esc(root.name)}</div><div class="mono small">{esc(root)}</div></div><div class="row"><div class="label">当前分支 / 提交</div><div class="value">{esc(current['branch'])} <span class="mono">{esc(current['head'][:12])}</span></div></div><div class="row"><div class="label">保存时间</div><div class="value">{esc(data.get('saved_at', '尚未保存') if data else '尚未保存')}</div></div></div></section>
 <section class="card"><div class="card-head"><div><h2>变化明细</h2><div class="small">忽略文件和子模块内部未纳入比较</div></div></div>{detail_html}<div class="actions"><a class="button secondary" href="/">刷新状态</a></div></section>
 <section class="card"><h2>怎样记录验证？</h2><p class="small">在目标仓库的终端执行命令，结果会出现在这里。网页不会执行命令。</p><div class="mono">relay record -- python -m unittest</div></section></div></div>
@@ -171,7 +180,9 @@ class Handler(BaseHTTPRequestHandler):
         payload = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'sha256-{SCRIPT_HASH}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; script-src 'sha256-{SCRIPT_HASH}' 'sha256-{ui_history.SCRIPT_HASH}'; "
+                         "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
