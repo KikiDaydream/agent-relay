@@ -38,9 +38,13 @@ def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
     return tuple(command), cwd
 
 
+def record_keys(records: list) -> list[tuple[tuple[str, ...], str]]:
+    """Validate in original order, including superseded records, before grouping."""
+    return [_record_key(record, number) for number, record in enumerate(records, start=1)]
+
+
 def latest_checks(records: list, current: dict) -> list[dict]:
-    # Validate in original order, including superseded records, before grouping.
-    keys = [_record_key(record, number) for number, record in enumerate(records, start=1)]
+    keys = record_keys(records)
     latest = {}
     for key, record in zip(reversed(keys), reversed(records)):
         latest.setdefault(key, record)

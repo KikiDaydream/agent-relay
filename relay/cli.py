@@ -407,6 +407,8 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
     resume_parser = sub.add_parser("resume", help="显示交接和 Git 状态变化")
     resume_parser.add_argument("--json", action="store_true", help="输出结构化交接数据")
+    retries_parser = sub.add_parser("retries", help="按命令参数和执行目录追溯失败与重试，不执行命令")
+    retries_parser.add_argument("--json", action="store_true", help="输出结构化的失败和重试记录")
     checks_parser = sub.add_parser("checks", help="按命令参数和执行目录查看最近一次记录")
     checks_parser.add_argument("--json", action="store_true", help="输出结构化的最近检查结果")
     ui = sub.add_parser("ui", help="在本机浏览器中打开交接界面")
@@ -750,6 +752,9 @@ def main(argv=None) -> int:
                 return 3
         if args.action == "record":
             return record(root, args)
+        if args.action == "retries":
+            from .retries import retries
+            return retries(root, as_json=args.json)
         if args.action == "checks":
             from .checks import checks
             return checks(root, as_json=args.json)
