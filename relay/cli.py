@@ -443,6 +443,9 @@ def parser() -> argparse.ArgumentParser:
     history_parser = sub.add_parser("history", help="列出或只读查看明确保留的交接版本", allow_abbrev=False)
     history_parser.add_argument("version", nargs="?", metavar="版本", help="history 列出的完整版本，省略时只列版本和时间")
     history_parser.add_argument("--json", action="store_true", help="输出结构化版本信息")
+    diff_parser = sub.add_parser("diff", help="只读比较两个已保留版本的交接自述", allow_abbrev=False)
+    diff_parser.add_argument("before", metavar="起始版本", help="relay history 列出的完整版本（-）")
+    diff_parser.add_argument("after", metavar="目标版本", help="relay history 列出的完整版本（+）")
     resume_parser = sub.add_parser("resume", help="显示交接和 Git 状态变化")
     resume_parser.add_argument("--json", action="store_true", help="输出结构化交接数据")
     checks_parser = sub.add_parser("checks", help="按命令参数和执行目录查看最近一次记录")
@@ -792,6 +795,10 @@ def record_warning(rec: object, number: int) -> str | None:
 
 def main(argv=None) -> int:
     try:
+        # argparse can echo surplus arguments verbatim, before ID resolution.
+        argv = sys.argv[1:] if argv is None else list(argv)
+        if argv and argv[0] == "diff" and any(not arg.isprintable() for arg in argv[1:]):
+            raise RelayError("请提供 relay history 列出的两个完整交接版本。")
         args = parser().parse_args(argv)
         if args.action == "doctor":
             from .doctor import doctor
@@ -821,6 +828,9 @@ def main(argv=None) -> int:
         if args.action == "history":
             from .history import history
             return history(root, args.version, as_json=args.json)
+        if args.action == "diff":
+            from .handoff_diff import diff
+            return diff(root, args.before, args.after)
         return resume(root, as_json=args.json)
     except RelayError as exc:
         print_text(f"relay: {exc}", file=sys.stderr)
