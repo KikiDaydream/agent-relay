@@ -16,6 +16,23 @@ python -m pip install .
 
 Windows 用户也可以跳过安装。把下文命令中的 `relay` 换成项目里的 `relay.cmd` 的完整路径，例如 `C:\tools\agent-relay\relay.cmd resume`。
 
+<details>
+<summary>开发时验证安装后的 relay 命令</summary>
+
+在 Agent Relay 的 Git 工作区根目录运行以下命令。需要可用的 `venv`、`ensurepip` 和源码树外的临时目录。
+
+```bash
+python -I -B tests/installed_cli.py -v
+```
+
+测试复制 Git 跟踪文件的当前内容，构建 wheel 并安装到临时虚拟环境。在另一个临时 Git 仓库中，它直接调用安装生成的 `relay`（Windows 上为 `relay.exe`），用 `save` 和 `resume --json` 核对目标、下一步和提交。随后移走临时环境中的包，确认同一入口无法从源码或已有安装中找到它。
+
+普通单测不会运行此检查。独立的 Installed CLI 工作流会在以 `main` 为目标的 PR 和推送到 `main` 时运行。
+
+构建可能需要联网。测试忽略 pip 配置文件，可以用 `PIP_INDEX_URL` 指定包索引。离线复跑时，设置 `PIP_NO_INDEX=1`，并将 `PIP_FIND_LINKS` 指向已备好构建依赖的本地目录。
+
+</details>
+
 ### 第一次交接
 
 切换到**需要交接的 Git 仓库**。仓库至少要有一次提交。
