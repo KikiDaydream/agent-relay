@@ -11,22 +11,26 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and not re.search(r"[\x00\ud800-\udfff]", value)
 
 
-def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
-    label = f"第 {number} 条命令记录"
-    if not isinstance(record, dict):
-        raise RelayError(f"{label}无效，应为对象。")
-    command = record.get("command")
+def check_key(command: object, cwd: object, label: str) -> tuple[tuple[str, ...], str]:
+    """Validate the exact argv and historical directory shared by records and requirements."""
     if (not isinstance(command, list) or not command or not command[0]
             or not all(_text(arg) for arg in command)):
         raise RelayError(f"{label}的命令参数无效。")
 
     # Only '/' separates recorded components. A backslash or colon can be
     # literal POSIX data. Reject rooted and parent forms even with mixed slashes.
-    cwd = record.get("cwd", ".")
     if (not _text(cwd) or cwd.startswith(("/", "\\")) or re.match(r"[A-Za-z]:[/\\]", cwd)
             or re.search(r"(?:^|[/\\])\.\.(?:[/\\]|\Z)", cwd)
             or (cwd != "." and any(part in ("", ".") for part in cwd.split("/")))):
         raise RelayError(f"{label}的执行目录 cwd 无效。")
+    return tuple(command), cwd
+
+
+def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
+    label = f"第 {number} 条命令记录"
+    if not isinstance(record, dict):
+        raise RelayError(f"{label}无效，应为对象。")
+    key = check_key(record.get("command"), record.get("cwd", "."), label)
     if type(record.get("exit_code")) is not int:
         raise RelayError(f"{label}的退出码无效。")
     changed = record.get("changed_during_run")
@@ -35,7 +39,7 @@ def _record_key(record: object, number: int) -> tuple[tuple[str, ...], str]:
     when = record.get("recorded_at")
     if not _text(when) or not when.strip() or not when.isprintable():
         raise RelayError(f"{label}的记录时间无效。")
-    return tuple(command), cwd
+    return key
 
 
 def latest_checks(records: list, current: dict) -> list[dict]:

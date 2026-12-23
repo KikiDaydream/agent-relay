@@ -43,6 +43,7 @@ relay checks
 | 要做的事 | 命令 |
 | --- | --- |
 | [检查仓库和交接文件](#检查仓库和交接文件) | `relay doctor` |
+| [按清单核对多项检查](#按清单核对多项检查) | `relay verify .agent-relay/checks.json` |
 | [保存或更新任务](#保存或更新任务) | `relay save --goal "任务目标" --next "下一步"` |
 | [运行命令并记录结果](#运行命令并记录结果) | `relay record -- python -B -m unittest` |
 | [查看交接和全部历史](#查看交接和全部历史) | `relay resume` |
@@ -173,6 +174,40 @@ relay save --if-revision "$($draft.revision)" --next "核对回归结果"
 - 参数错误时退出 **2**。`read` 遇到记录无法读取或编辑字段损坏时也退出 **2**，只向标准错误报告，不输出 JSON。
 
 `read` 不扫描工作区，也不输出命令历史。请用 `resume` 查看 Git 变化和命令证据。需要结构化结果时可用 `resume --json`。请勿把另一次调用的内容与 `read` 的版本拼在一起保存。
+
+### 按清单核对多项检查
+
+例如，交接要求在仓库根目录和 `pkg` 分别跑过测试。在仓库根目录把下面的 UTF-8 JSON 保存为 `.agent-relay/checks.json`。该目录不计入快照。如果要把清单作为项目文件提交，请在记录命令前准备好它，否则新增或修改清单本身就可能让结果过期。
+
+```json
+{
+  "schema_version": 1,
+  "checks": [
+    {"cwd": ".", "command": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]},
+    {"cwd": "pkg", "command": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"]}
+  ]
+}
+```
+
+```bash
+relay verify .agent-relay/checks.json
+relay verify .agent-relay/checks.json --json
+```
+
+清单路径相对调用目录解析。每项都要明确写出仓库相对目录 `cwd` 和完整的命令字符串数组 `command`，包括程序名，省略 `relay record` 及其分隔符 `--`。程序名不能为空。参数的顺序、空格和空字符串都参与匹配。目录沿用 [`checks` 的规则](#只看每项检查的最近结果)。版本必须为整数 1，清单不能为空，不接受额外字段、重复字段或重复的检查项。
+
+`verify` 只读取交接并对照一次仓库快照，不执行清单中的命令，也不改写交接。它校验全部命令历史，按清单顺序逐项报告。同一目录和完整参数只取最后追加的记录，所以根目录通过不能代替 `pkg` 通过，后来失败也不能用更早的成功抵消。
+
+| `status` | 判断 |
+| --- | --- |
+| `missing` | 没有匹配记录 |
+| `failed` | 最新记录的退出码非零，可能同时过期 |
+| `stale` | 退出码为 0，但无法确认记录仍对应当前快照 |
+| `passed` | 退出码为 0 且 `current` 为 `true` |
+
+`--json` 输出 `schema_version`、整体是否通过的 `passed` 和 `checks` 数组。每项在 `checks` 命令的结果字段上增加 `status`，缺失时 `exit_code`、`recorded_at`、`changed_during_run` 和 `current` 都为 `null`。
+
+全部通过返回 0，任一项未通过返回 1。参数或清单无效、尚无交接、命令记录损坏或读取失败时返回 2，仅向标准错误报告。通过只能证明记录符合清单，无法确认实际运行了多少用例。
 
 ### 只看每项检查的最近结果
 
