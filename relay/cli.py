@@ -68,9 +68,35 @@ def git(root: Path, *args: str, check: bool = True) -> bytes:
     return p.stdout
 
 
+def _check_windows_path(path: Path) -> None:
+    if any(part != ".." and re.search(r"[\x00-\x1f]|[ .]\Z", part) for part in path.parts):
+        raise RelayError("仓库路径在 Windows 上无法准确定位，请检查工作树设置。")
+
+
+def _check_windows_worktree(cwd: Path) -> None:
+    # Git may already have trimmed names by the time it prints the root.
+    _check_windows_path(cwd)
+    if "GIT_WORK_TREE" in os.environ:
+        _check_windows_path(Path(os.environ["GIT_WORK_TREE"]))
+        return
+    # GIT_CONFIG redirects only the config command, not rev-parse.
+    env = os.environ.copy()
+    env.pop("GIT_CONFIG", None)
+    config = subprocess.run(["git", "-C", str(cwd), "config", "--null", "--path", "--get", "core.worktree"],
+                            capture_output=True, env=env)
+    if config.returncode == 1 and not config.stdout and not config.stderr:
+        return  # No configured worktree.
+    if config.returncode or not config.stdout.endswith(b"\0"):
+        raise RelayError("无法核对 Git 的 core.worktree 设置。")
+    _check_windows_path(Path(os.fsdecode(config.stdout[:-1])))
+
+
 def repo_root() -> Path:
     try:
-        raw = git(Path.cwd(), "rev-parse", "--show-toplevel")
+        cwd = Path.cwd()
+        if os.name == "nt":
+            _check_windows_worktree(cwd)
+        raw = git(cwd, "rev-parse", "--show-toplevel")
     except FileNotFoundError as exc:
         raise RelayError("未找到 Git，请先安装 Git。") from exc
     # Git appends one LF. Any preceding whitespace belongs to the name.
@@ -78,10 +104,7 @@ def repo_root() -> Path:
     if not root.is_absolute():
         raise RelayError("Git 未返回有效的仓库根目录。")
     if os.name == "nt":
-        # Git may already have normalized the override using Win32 APIs.
-        for path in (root, Path(os.environ.get("GIT_WORK_TREE", "."))):
-            if any(part != ".." and re.search(r"[\x00-\x1f]|[ .]\Z", part) for part in path.parts):
-                raise RelayError("仓库路径在 Windows 上无法准确定位，请检查工作树设置。")
+        _check_windows_path(root)
     return root.resolve()
 
 

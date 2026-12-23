@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,59 @@ class WorktreeNameTests(unittest.TestCase):
                 else:
                     self.relay(self.other, "save", "--next", "not allowed", env=env, expected=2)
                 self.assertEqual(self.before, (self.neighbor.read_bytes(), self.neighbor.stat().st_mtime_ns))
+
+    def make_windows_pair(self, suffix):
+        # Create two real siblings. Only the extended path preserves the suffix
+        # during creation. Rename it before normal temp directory cleanup.
+        raw = str(self.other) + suffix
+        twin = Path("\\\\?\\" + raw)
+        twin.mkdir()
+        self.addCleanup(twin.rename, self.root / ("cleanup-" + str(len(suffix))))
+        self.assertFalse(twin.samefile(self.other))
+        shutil.copytree(self.other / ".git", twin / ".git")
+        local = twin / ".agent-relay/checkpoint.json"
+        local.parent.mkdir()
+        local.write_bytes(self.before[0].replace(b"sibling-only", b"local-only"))
+        return raw, local
+
+    def assert_ambiguous_worktree_rejected(self, cwd, local):
+        before = local.read_bytes(), local.stat().st_mtime_ns
+        marker = self.root / "unexpected-command"
+        code = "from pathlib import Path; import sys; Path(sys.argv[1]).touch()"
+        for args in (("read",), ("save", "--next", "not allowed"),
+                     ("record", "--", sys.executable, "-B", "-c", code, marker)):
+            with self.subTest(action=args[0]):
+                self.relay(cwd, *args, expected=2)
+                self.assertFalse(marker.exists())
+                self.assertEqual(before, (local.read_bytes(), local.stat().st_mtime_ns))
+                self.assertEqual(self.before, (self.neighbor.read_bytes(), self.neighbor.stat().st_mtime_ns))
+
+    @unittest.skipUnless(os.name == "nt", "Win32 directory normalization")
+    def test_windows_raw_cwd_before_git_normalization(self):
+        for suffix in (" ", ".."):
+            with self.subTest(suffix=suffix):
+                raw, local = self.make_windows_pair(suffix)
+                # Without the final separator CreateProcess itself can trim
+                # the name before the child can observe its actual directory.
+                cwd = raw + "\\"
+                seen = subprocess.check_output(
+                    [sys.executable, "-B", "-c", "import os; print(os.getcwd())"],
+                    cwd=cwd, env=self.env, timeout=20)
+                self.assertEqual(seen.decode("utf-8").rstrip("\r\n"), raw)
+                self.assert_ambiguous_worktree_rejected(cwd, local)
+
+    @unittest.skipUnless(os.name == "nt", "Win32 configured worktree normalization")
+    def test_windows_core_worktree_and_environment_precedence(self):
+        for suffix in (" ", ".."):
+            with self.subTest(suffix=suffix):
+                raw, local = self.make_windows_pair(suffix)
+                subprocess.run(["git", "config", "core.worktree", raw], cwd=self.other,
+                               env=self.env, check=True, timeout=20)
+                self.assert_ambiguous_worktree_rejected(self.other, local)
+                override = dict(self.env, GIT_WORK_TREE=str(self.other))
+                out = subprocess.check_output([sys.executable, "-B", LAUNCHER, "read"],
+                                              cwd=self.other, env=override, timeout=25)
+                self.assertEqual(json.loads(out)["self_reported"]["goal"], "sibling-only")
 
     @unittest.skipUnless(os.name == "posix", "real POSIX trailing whitespace")
     def test_separate_checkouts_preserve_root_for_read_save_and_record(self):
