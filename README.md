@@ -14,6 +14,8 @@ Agent Relay 帮你和编程智能体在同一个 Git 仓库里接着上次的工
 python -m pip install .
 ```
 
+直接使用源码时，可在需要交接的仓库中运行 `python "/path/to/agent-relay/run_relay.py" resume`。脚本使用同目录下的 `relay` 包，即使设置了 `PYTHONSAFEPATH` 或使用 `python -I` 也无需安装。
+
 Windows 用户也可以跳过安装。把下文命令中的 `relay` 换成项目里的 `relay.cmd` 的完整路径，例如 `C:\tools\agent-relay\relay.cmd resume`。
 
 ### 第一次交接
