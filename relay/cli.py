@@ -295,6 +295,7 @@ def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
         raw = path_for(root).read_bytes()
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields,
                           parse_constant=_finite_number, parse_float=_finite_number)
+        # True and 1.0 also compare equal to version 1.
         if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
                 or data["schema_version"] != VERSION or not isinstance(data.get("snapshot"), dict)
                 or not isinstance(data.get("records"), list)):
@@ -303,7 +304,7 @@ def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
     except FileNotFoundError:
         return None, "missing"
     except RecursionError as exc:
-        raise RelayError("交接记录嵌套过深，无法读取，未覆盖原文件。") from exc
+        raise RelayError("交接记录嵌套过深，无法读取。") from exc
     except (OSError, ValueError) as exc:
         raise RelayError(f"交接记录无法读取，未覆盖原文件：{exc}") from exc
 
