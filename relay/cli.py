@@ -70,9 +70,19 @@ def git(root: Path, *args: str, check: bool = True) -> bytes:
 
 def repo_root() -> Path:
     try:
-        return Path(os.fsdecode(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())).resolve()
+        raw = git(Path.cwd(), "rev-parse", "--show-toplevel")
     except FileNotFoundError as exc:
         raise RelayError("未找到 Git，请先安装 Git。") from exc
+    # Git appends one LF. Any preceding whitespace belongs to the name.
+    root = Path(os.fsdecode(raw.removesuffix(b"\n")))
+    if not root.is_absolute():
+        raise RelayError("Git 未返回有效的仓库根目录。")
+    if os.name == "nt":
+        # Git may already have normalized the override using Win32 APIs.
+        for path in (root, Path(os.environ.get("GIT_WORK_TREE", "."))):
+            if any(part != ".." and re.search(r"[\x00-\x1f]|[ .]\Z", part) for part in path.parts):
+                raise RelayError("仓库路径在 Windows 上无法准确定位，请检查工作树设置。")
+    return root.resolve()
 
 
 def sha(data: bytes) -> str:
