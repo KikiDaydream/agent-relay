@@ -80,6 +80,45 @@ class IgnoreTests(unittest.TestCase):
         self.assertEqual(original, (path.read_bytes(), path.stat().st_mtime_ns))
         self.assertEqual(ignore.read_bytes().splitlines(), [b"/.agent-relay/"])
 
+    def test_index_aliases_are_tracked_on_case_insensitive_git(self):
+        self.git("config", "core.ignoreCase", "true")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        blob = self.git("hash-object", "-w", CHECKPOINT).strip().decode("ascii")
+        for alias in (".agent-relay/CHECKPOINT.JSON", ".Agent-Relay/checkpoint.json"):
+            with self.subTest(alias=alias):
+                self.git("read-tree", "--empty")
+                self.git("update-index", "--add", "--cacheinfo", "100644", blob, alias)
+                self.check_ignore("tracked")
+                if (self.root / alias).exists():
+                    self.relay("save", "--next", alias)
+                    self.assertIn(alias.encode(), self.git("add", "-n", "-A"))
+
+    def test_distinct_case_on_case_sensitive_filesystem(self):
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        alias = ".agent-relay/CHECKPOINT.JSON"
+        if (self.root / alias).exists():
+            self.skipTest("case-insensitive filesystem")
+        self.git("config", "core.ignoreCase", "false")
+        (self.root / alias).write_text("other", encoding="utf-8")
+        self.git("add", "-f", "--", alias)
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        self.check_ignore("ignored")
+
+    def test_tracked_descendant_is_not_the_checkpoint(self):
+        path = self.root / CHECKPOINT
+        path.mkdir(parents=True)
+        (path / "inside").write_text("fixture", encoding="utf-8")
+        self.git("add", "--", CHECKPOINT + "/inside")
+        (path / "inside").unlink()
+        path.rmdir()
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        self.check_ignore("ignored")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        self.check_ignore("ignored")
+        self.git("add", "-A")
+        self.assertNotIn(CHECKPOINT.encode(), self.git("ls-files", "-z").split(b"\0"))
+
     def test_git_error_is_not_evidence_of_exclusion(self):
         failure = subprocess.CompletedProcess([], 128, b"", b"")
         with patch.object(doctor.subprocess, "run", return_value=failure):

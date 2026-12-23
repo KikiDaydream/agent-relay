@@ -107,23 +107,42 @@ def _check_checkpoint(root: Path) -> dict:
     return {"name": "checkpoint", "status": "ok", "detail": str(path)}
 
 
+def _tracked_checkpoint(root: Path, path: str) -> bool:
+    # A pathspec could also select tracked descendants, or miss a case alias.
+    target = path.encode("ascii")
+    entries = git(root, "ls-files", "--cached", "-z").split(b"\0")
+    if target in entries:
+        return True
+    aliases = [name for name in entries if name.lower() == target]
+    if not aliases:
+        return False
+    if git(root, "config", "--bool", "--default=false", "--get", "core.ignoreCase").strip() == b"true":
+        return True
+    # A copied repository can retain a setting from a case-sensitive volume.
+    for name in aliases:
+        try:
+            if (root / path).samefile(root / os.fsdecode(name)):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def _check_ignore(root: Path) -> dict:
     """Ask Git about the checkpoint path even before the first save."""
     path = path_for(root).relative_to(root).as_posix()
     check = {"name": "checkpoint_ignore", "status": "error", "state": "unknown",
              "detail": f"无法确认 Git 是否忽略 {path}。"}
     try:
-        result = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", "--", path],
+        if _tracked_checkpoint(root, path):
+            check.update(state="tracked", detail=f"Git 已跟踪 {path}，仅添加忽略规则无法停止跟踪。")
+            return check
+        result = subprocess.run(["git", "-C", str(root), "check-ignore", "--no-index", "-q", "--", path],
                                 capture_output=True)
         if result.returncode == 0:
             check.update(status="ok", state="ignored", detail=f"Git 已忽略 {path}。")
         elif result.returncode == 1:
-            # check-ignore treats a tracked file as not ignored, even with a matching rule.
-            if git(root, "ls-files", "--cached", "-z", "--", path):
-                check.update(state="tracked", detail=f"Git 已跟踪 {path}，仅添加忽略规则无法停止跟踪。")
-            else:
-                check.update(state="not_ignored",
-                             detail=f"Git 未忽略 {path}，请检查 .gitignore 或本地排除规则。")
+            check.update(state="not_ignored", detail=f"Git 未忽略 {path}，请检查 .gitignore 或本地排除规则。")
     except (OSError, RelayError):
         pass
     return check
