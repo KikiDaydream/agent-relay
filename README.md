@@ -29,6 +29,8 @@ relay record -- python -B -m unittest discover -s tests -v
 
 `record` 会实际执行 `--` 后面的命令。请换成你项目里的测试命令。交接文件会保存命令参数和退出码，终端里的测试输出不会写入文件。
 
+即使全部用例都跳过，命令也可能返回 0。需要用例计数时，可选用 [unittest 计数入口](docs/unittest.md)，例如 `relay record -- "D:\venvs\project\Scripts\python.exe" -B -m relay.unittest_runner discover -s tests -v`。请换成已安装 Relay 的目标解释器绝对路径，接手时核对 `checks --json` 中的 `unittest.status` 和计数。
+
 **接手时**，在同一仓库中查看交接。下面两条命令都不会重新执行测试。
 
 ```bash

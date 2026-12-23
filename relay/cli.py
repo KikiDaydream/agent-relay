@@ -416,6 +416,7 @@ def parser() -> argparse.ArgumentParser:
                    help="仅在版本与 relay read 的结果一致时保存，missing 表示仅首次创建")
     sub.add_parser("read", help="以 JSON 读取供编辑的任务内容和版本")
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell", allow_abbrev=False)
+    r.epilog = "记录用例计数时请指定目标解释器的绝对路径：relay record -- <Python 绝对路径> -B -m relay.unittest_runner discover -s tests"
     r.add_argument("--here", action="store_true", help="在仓库内的当前目录执行，默认在仓库根目录执行")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
     resume_parser = sub.add_parser("resume", help="显示交接和 Git 状态变化")
@@ -543,9 +544,9 @@ def _command_status(proc: subprocess.Popen | None) -> str:
     return f"命令已执行（退出码 {proc.returncode}）"
 
 
-def _confirm_record(exit_code: int) -> None:
+def _confirm_record(exit_code: int, note: str = "") -> None:
     out = sys.stdout
-    message = _stream_text(f"已记录退出码 {exit_code}。", out)
+    message = _stream_text(f"已记录退出码 {exit_code}。{note}", out)
     if out is sys.__stdout__ and isinstance(out, io.TextIOWrapper) and not out.isatty():
         # A failed BufferedWriter.flush() leaves bytes for Python to retry at
         # shutdown, replacing the CLI's exit code with 120. Bypass it for this line.
@@ -560,6 +561,8 @@ def _confirm_record(exit_code: int) -> None:
 
 
 def record(root: Path, args) -> int:
+    from . import unittest_evidence
+
     here = _here_location(root) if getattr(args, "here", False) else None
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
@@ -586,21 +589,24 @@ def record(root: Path, args) -> int:
     try:
         # Keep the handle so an interrupted wait can report what we actually observed.
         # Inherit the verified directory. Its old pathname may have been reused.
-        proc = subprocess.Popen(command, cwd=None if here else root)
-        try:
-            proc.wait()
-        except BaseException:
-            # No pipes to close. Popen.__exit__ could wait again and mask the
-            # original interrupt, so bound the cleanup wait here instead.
-            if proc.returncode is None:
-                with suppress(OSError):
-                    proc.kill()
-                try:
-                    proc.wait(timeout=0.25)
-                except (OSError, subprocess.TimeoutExpired):
+        with unittest_evidence.capture(command) as (options, report):
+            proc = subprocess.Popen(command, cwd=None if here else root, **options)
+            try:
+                proc.wait()
+            except BaseException:
+                # No pipes to close. Popen.__exit__ could wait again and mask the
+                # original interrupt, so bound the cleanup wait here instead.
+                if proc.returncode is None:
                     with suppress(OSError):
-                        proc.poll()
-            raise
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=0.25)
+                    except (OSError, subprocess.TimeoutExpired):
+                        with suppress(OSError):
+                            proc.poll()
+                raise
+            if report is not None:
+                counts = unittest_evidence.read_counts(report)
         _check_here(root, here)
         try:
             after = snapshot(root)
@@ -612,6 +618,10 @@ def record(root: Path, args) -> int:
         entry = {"command": command, "cwd": relative_cwd, "exit_code": proc.returncode, "recorded_at": now(),
                  "duration_seconds": round(time.monotonic() - start, 3),
                  "fingerprint": after["fingerprint"], "changed_during_run": before["fingerprint"] != after["fingerprint"]}
+        note = ""
+        if report is not None:
+            entry["unittest"] = counts
+            note = unittest_evidence.describe(unittest_evidence.summary(entry, not entry["changed_during_run"]))
         with _locked_checkpoint(root) as (data, revision):
             if revision != expected_revision:
                 raise StaleCheckpoint("执行期间交接记录被其他进程修改，未覆盖，请重新核对。")
@@ -620,7 +630,7 @@ def record(root: Path, args) -> int:
             recorded = None
             _write_checkpoint(root, data)
             recorded = True
-        _confirm_record(proc.returncode)
+        _confirm_record(proc.returncode, note)
     except KeyboardInterrupt:
         if recorded is None:
             state = "无法确认结果是否已写入"

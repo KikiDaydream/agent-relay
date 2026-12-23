@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 
+from . import unittest_evidence
 from .cli import RelayError, load, print_text, record_freshness, snapshot
 from .interruptions import describe_interruption, valid_interruptions
 
@@ -53,6 +54,7 @@ def latest_checks(records: list, current: dict) -> list[dict]:
     for (_, cwd), record in latest.items():
         facts = record_freshness(record, current)
         result.append({"command": record["command"], "cwd": cwd, "exit_code": record["exit_code"],
+                       **unittest_evidence.summary(record, facts["current"]),
                        "recorded_at": record["recorded_at"], "changed_during_run": facts["changed_during_run"],
                        "current": facts["current"],
                        **({"interruptions": record["interruptions"]} if "interruptions" in record else {})})
@@ -74,8 +76,10 @@ def checks(root: Path, as_json: bool) -> int:
         if "interruptions" in entry:
             lines.append(f"- {entry['command']!r}（执行目录 {entry['cwd']!r}；{describe_interruption(entry)}；"
                          f"上次完整记录的退出码 {entry['exit_code']}；{entry['recorded_at']}）")
-            continue
-        lines.append(f"- {entry['command']!r}（执行目录 {entry['cwd']!r}；退出码 {entry['exit_code']}；"
-                     f"{freshness}；{entry['recorded_at']}）")
+        else:
+            lines.append(f"- {entry['command']!r}（执行目录 {entry['cwd']!r}；退出码 {entry['exit_code']}；"
+                         f"{freshness}；{entry['recorded_at']}）")
+        if note := unittest_evidence.describe(entry):
+            lines.append(f"  {note}")
     print_text("\n".join(lines))
     return 0
