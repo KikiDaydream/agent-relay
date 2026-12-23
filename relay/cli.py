@@ -402,6 +402,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--if-revision", action="append", metavar="版本",
                    help="仅在版本与 relay read 的结果一致时保存，missing 表示仅首次创建")
     sub.add_parser("read", help="以 JSON 读取供编辑的任务内容和版本")
+    brief_parser = sub.add_parser("brief", help="生成可粘贴的只读交接摘要", allow_abbrev=False)
+    brief_parser.add_argument("--max-chars", action="append", metavar="N",
+                              help="字符上限，含换行和截断提示（256 到 65536，默认 2000）")
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell", allow_abbrev=False)
     r.add_argument("--here", action="store_true", help="在仓库内的当前目录执行，默认在仓库根目录执行")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
@@ -739,6 +742,9 @@ def main(argv=None) -> int:
         root = repo_root()
         if args.action == "read":
             return read(root)
+        if args.action == "brief":
+            from .brief import brief
+            return brief(root, args.max_chars)
         if args.action == "save":
             revisions = args.if_revision
             if revisions and (len(revisions) != 1 or not REVISION_PATTERN.fullmatch(revisions[0])):
