@@ -440,6 +440,11 @@ def parser() -> argparse.ArgumentParser:
     r = sub.add_parser("record", help="实际执行命令并记录退出码，不使用 shell", allow_abbrev=False)
     r.add_argument("--here", action="store_true", help="在仓库内的当前目录执行，默认在仓库根目录执行")
     r.add_argument("command", nargs=argparse.REMAINDER, help="在 -- 后填写命令与参数")
+    restore_parser = sub.add_parser("restore", help="预览或确认恢复一版交接自述为草稿", allow_abbrev=False)
+    restore_parser.add_argument("version", metavar="版本", help="relay history 列出的完整版本")
+    restore_parser.add_argument("--apply", action="count", default=0, help="确认替换四项自述，须同时指定 --if-revision")
+    restore_parser.add_argument("--if-revision", action="append", metavar="revision",
+                                help="预览时的当前交接文件版本，须与 --apply 一起使用")
     history_parser = sub.add_parser("history", help="列出或只读查看明确保留的交接版本", allow_abbrev=False)
     history_parser.add_argument("version", nargs="?", metavar="版本", help="history 列出的完整版本，省略时只列版本和时间")
     history_parser.add_argument("--json", action="store_true", help="输出结构化版本信息")
@@ -479,6 +484,8 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
     current = snapshot(root)
     from .history import history_mode, update_history
     mode = history_mode(root, getattr(args, "history", None))
+    restored_version = getattr(args, "restored_version", None)
+    check_confirmation = mode is not None or restored_version is not None
     with _locked_checkpoint(root) as (previous, revision):
         if expected_revision is not None and revision != expected_revision:
             raise StaleCheckpoint("交接记录已被修改。")
@@ -495,11 +502,14 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
         try:
             _write_checkpoint(root, data)
         except (OSError, ValueError) as exc:
-            if mode is None:
+            if not check_confirmation:
                 raise
             raise RelayError("交接文件写入失败，未保存。请检查文件和目录。") from exc
-    message = f"交接已保存：{path_for(root)}{notice}"
-    if mode is None:
+    label = "交接已保存"
+    if restored_version is not None:
+        label = f"已恢复交接草稿 {restored_version}（自述，未验证）。命令记录保持不变。\n交接文件"
+    message = f"{label}：{path_for(root)}{notice}"
+    if not check_confirmation:
         print_text(message)
     else:
         try:
@@ -810,6 +820,9 @@ def main(argv=None) -> int:
                 return 3
             except RecursionError as exc:
                 raise RelayError("交接记录嵌套过深，无法保存。") from exc
+        if args.action == "restore":
+            from .restore import restore
+            return restore(root, args)
         if args.action == "record":
             return record(root, args)
         if args.action == "checks":
