@@ -13,6 +13,7 @@ import shlex
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
+from .ui_conflict import CONFLICT_SCRIPT
 from .cli import (REVISION_PATTERN, RelayError, StaleCheckpoint, compare_snapshot, describe_record_freshness,
                   display_record_cwd, load_versioned, print_text, record_warning, save)
 
@@ -44,6 +45,8 @@ form.addEventListener("input", () => { warning.hidden = true; });
 """
 SCRIPT_HASH = base64.b64encode(hashlib.sha256(SIZE_CHECK.encode()).digest()).decode()
 
+CONFLICT_HASH = base64.b64encode(hashlib.sha256(CONFLICT_SCRIPT.encode()).digest()).decode()
+
 
 def esc(value) -> str:
     return html.escape(str(value), quote=True)
@@ -64,6 +67,8 @@ button,.button{display:inline-block;border:0;border-radius:9px;background:var(--
 .actions{display:flex;align-items:center;gap:12px;margin-top:20px;flex-wrap:wrap}.rows{display:grid;gap:12px}.row{border-top:1px solid #edf1f2;padding-top:12px;overflow-wrap:anywhere}.row:first-child{border:0;padding:0}.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
 .label{font-size:12px;color:var(--muted);margin-bottom:3px}.value{font-weight:650}.empty{color:var(--muted);font-size:14px}.list{margin:0;padding-left:20px}.list li{margin:5px 0;overflow-wrap:anywhere}.notice{padding:12px 14px;background:#fff3e2;border:1px solid #f5deb9;border-radius:9px;color:#825313;margin-bottom:20px}.foot{margin-top:22px;color:var(--muted);font-size:12px}
 .saved{white-space:pre-wrap;overflow-wrap:anywhere}
+.field-choice{font-size:14px;margin-top:8px;color:#285b58}.field-choice button{padding:6px 10px;margin-right:10px}.field-choice span{display:inline-block}
+@media(max-width:760px){.grid:has(#comparison)>.stack{display:contents}#comparison{grid-row:2}}
 @media(max-width:760px){.grid{grid-template-columns:1fr}.intro{align-items:start;flex-direction:column}header{padding:19px 20px}.header-note{display:none}main{padding:27px 16px 50px}h1{font-size:27px}}
 """
 
@@ -84,8 +89,11 @@ def editor(token: str, revision: str, fields: dict, *, confirm: bool = False) ->
 
 
 def saved_rows(saved: dict) -> str:
-    rows = "".join(f'<div class="row"><div class="label">{label}</div><div class="saved">{esc(saved[key]) or "（空）"}</div></div>'
-                   for key, label in FIELDS.items())
+    # Keep the empty-state label out of the text copied into the draft.
+    rows = "".join(
+        f'<div class="row" data-field="{key}"><div class="label">{label}</div>'
+        f'<div class="saved">{esc(saved[key])}</div>{"" if saved[key] else "（空）"}</div>'
+        for key, label in FIELDS.items())
     return f'<div class="rows">{rows}</div>'
 
 
@@ -128,7 +136,9 @@ def render(root: Path, token: str | None, *, draft: dict | None = None, error: s
             error = "交接已被其他窗口或命令行修改。"
         if data or stale:
             error += "请对照已保存内容编辑草稿。确认保存将用草稿覆盖已保存的四项内容，保留命令记录。"
-            comparison = f'<section class="card"><h2>已保存内容</h2>{saved_rows(saved)}</section>'
+            comparison = f'<section class="card" id="comparison"><h2>已保存内容</h2>{saved_rows(saved)}</section>'
+            if data:
+                comparison += f'<script type="module">{CONFLICT_SCRIPT}</script>'
     if token is None:
         subtitle = "只读模式 · 查看任务、命令记录和工作区变化"
         handoff = saved_rows(saved) if data else '<p class="empty">尚无交接记录。</p>'
@@ -171,7 +181,9 @@ class Handler(BaseHTTPRequestHandler):
         payload = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'sha256-{SCRIPT_HASH}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; script-src 'sha256-{SCRIPT_HASH}' 'sha256-{CONFLICT_HASH}'; "
+                         "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
