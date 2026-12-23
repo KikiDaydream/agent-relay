@@ -56,6 +56,19 @@ relay checks
 
 `relay doctor --json` 输出一个 JSON 对象。即使当前目录不在仓库中或找不到 Git，也会返回 `healthy: false`，此时 `repository` 为 `null`，`git` 检查为 `error`，`checkpoint` 检查为 `skipped`。如果已定位到仓库但尚无提交，Git 检查会报错，交接记录仍会单独检查。
 
+提交代码前，可在目标仓库中执行 `relay doctor --check-ignore`。交接文件含有任务文字、路径和命令参数。即使尚未保存过交接，也可以先检查 Git 对 `.agent-relay/checkpoint.json` 的处理方式。
+
+加上 `--json` 时，`checks` 数组末尾的 `checkpoint_ignore` 项用 `state` 表示结果。
+
+| 状态 | 含义与建议 |
+| --- | --- |
+| `ignored` | 当前 Git 规则会忽略该路径。 |
+| `not_ignored` | 保存后普通的 `git add -A` 可能将交接内容一起暂存。可将 `/.agent-relay/` 加入仓库的 `.gitignore` 或本地的 `.git/info/exclude`。 |
+| `tracked` | 文件已在 Git 索引中。先检查暂存区和提交历史，仅补忽略规则无法停止跟踪。 |
+| `unknown` | Git 查询出错或未定位到仓库，请先核对环境。 |
+
+只有原诊断通过且该项为 `ignored` 时，带此选项的命令才返回 0，否则返回 1。检查不会改动索引、忽略规则或交接记录。它只核对当前路径，不检查其他文件或既往提交，也不能阻止强制暂存。不加此选项时，原有输出和退出码不变。
+
 ### 本地网页界面
 
 在需要交接的 Git 仓库中运行以下命令。

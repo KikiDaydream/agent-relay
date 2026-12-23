@@ -415,6 +415,8 @@ def parser() -> argparse.ArgumentParser:
     ui.add_argument("--read-only", action="store_true", help="仅查看交接，禁止通过此网页服务保存")
     doctor_parser = sub.add_parser("doctor", help="检查当前仓库和交接记录是否可用")
     doctor_parser.add_argument("--json", action="store_true", help="输出结构化检查结果")
+    doctor_parser.add_argument("--check-ignore", action="store_true",
+                               help="另查交接文件是否已被 Git 忽略且未被跟踪")
     return p
 
 
@@ -735,7 +737,7 @@ def main(argv=None) -> int:
         args = parser().parse_args(argv)
         if args.action == "doctor":
             from .doctor import doctor
-            return doctor(as_json=args.json)
+            return doctor(as_json=args.json, check_ignore=args.check_ignore)
         root = repo_root()
         if args.action == "read":
             return read(root)
