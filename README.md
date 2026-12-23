@@ -47,6 +47,7 @@ relay checks
 | [运行命令并记录结果](#运行命令并记录结果) | `relay record -- python -B -m unittest` |
 | [查看交接和全部历史](#查看交接和全部历史) | `relay resume` |
 | [只看每项检查的最近结果](#只看每项检查的最近结果) | `relay checks` |
+| [核对指定命令是否有当前成功记录](#核对指定命令是否有当前成功记录) | `relay checks --require -- python -B -m unittest` |
 | [打开本地网页](#本地网页界面) | `relay ui` 或 `relay ui --read-only` |
 | [读取可编辑的任务和版本](#多个客户端编辑同一份交接) | `relay read` |
 
@@ -202,7 +203,27 @@ relay checks --json
 
 `--json` 输出 `schema_version` 和 `latest_checks` 数组，每项包含 `command`、`cwd`、`recorded_at`、`exit_code`、`changed_during_run` 和 `current`。只有快照指纹有效且一致、执行期间变化标记明确为 `false` 时，`current` 才为 `true`。失败的检查也可以对应当前快照。没有命令记录时数组为空，测试状态未知。
 
-读取成功时 `checks` 自身返回 0，检查结果请看各项的 `exit_code`。若记录损坏，例如显式写入空目录、`null` 或越界路径，命令在标准错误中标明记录序号并返回 2，标准输出留空。
+默认情况下，读取成功时 `checks` 自身返回 0，检查结果请看各项的 `exit_code`。若记录损坏，例如显式写入空目录、`null` 或越界路径，命令在标准错误中标明记录序号并返回 2，标准输出留空。
+
+### 核对指定命令是否有当前成功记录
+
+接手时如果要求跑过完整测试，单项测试的成功记录不能代替它。用 `--require` 指明要找的命令，Relay 只读记录，**不会执行** `--` 后的内容。
+
+```bash
+relay checks --require -- python -B -m unittest discover -s tests -v
+```
+
+默认匹配仓库根目录。若原来是用 `relay record --here` 在子目录里执行的，请在同一目录用 `relay checks --require --here -- ...` 核对。命令名、每个参数及其顺序都要相同。只看该组最后追加的一条，不回退到更早的成功记录。
+
+| 返回值 | 含义 |
+| --- | --- |
+| 0 | 找到匹配记录，命令退出码为 0 且 `current` 为 `true` |
+| 1 | 已读取交接，但没有匹配记录、最近命令失败或无法确认结果仍适用 |
+| 2 | 参数错误、尚无交接文件、记录损坏或查询出错 |
+
+在 `--` 前加 `--json` 可读取同一格式的 `latest_checks`，只包含匹配的一条记录，未匹配时为空数组。即使只查一项，也会校验全部历史。修改交接目标会保留命令历史，返回 0 不能证明该命令覆盖了新目标或实际执行了多少项测试。
+
+所有读取交接的命令都要求文件中的 `schema_version` 为受支持的整数。布尔值 `true`、浮点数 `1.0` 或嵌套过深而无法解析的 JSON 会被报告为读取错误。查看帮助请用 `relay checks -h` 或 `relay checks --help`，避免与 `--here` 缩写冲突。
 
 ## 当前边界
 

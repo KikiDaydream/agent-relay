@@ -1914,11 +1914,128 @@ sys.exit(rc)
         self.assertEqual(text.returncode, 0, text.stderr)
         self.assertIn("退出码 7", text.stdout)
         self.assertNotIn("退出码 0", text.stdout)
+        required = self.relay("checks", "--require", "--", *command)
+        self.assertEqual(required.returncode, 1, required.stderr)
+        self.assertIn("退出码 7", required.stdout)
         history = json.loads(self.relay("resume", "--json").stdout)["records"]
         self.assertEqual([record["exit_code"] for record in history], [0, 7])
         self.assertEqual(counter.read_bytes(), b"xx")
         self.assertEqual(checkpoint.read_bytes(), before)
         self.assertEqual(checkpoint.stat().st_mtime_ns, mtime)
+
+    def test_checks_require_matches_exact_argv_and_directory_without_running(self):
+        self.save()
+        sub = self.root / "pkg"
+        sub.mkdir()
+        path = cli.path_for(self.root)
+        marker = path.parent / "runs"
+        script = "import sys; open(sys.argv[1], 'ab').write(b'x')"
+        prefix = [sys.executable, "-B", "-c", script, str(marker)]
+        suffix = ["--json", "--", ""]
+        command = [*prefix, "a b", *suffix]
+        original = self.relay("record", "--here", "--", *command, cwd=sub)
+        self.assertEqual(original.returncode, 0, original.stderr)
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        # Same argv at the root, or the same words in separate arguments, does not match.
+        options = ["checks", "--json", "--require"]
+        root = self.relay(*options, "--", *command, cwd=sub)
+        self.assertEqual(root.returncode, 1, root.stderr)
+        self.assertEqual(json.loads(root.stdout)["latest_checks"], [])
+        missing = self.relay(*options, "--here", "--", *prefix, "a", "b", *suffix, cwd=sub)
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertEqual(json.loads(missing.stdout)["latest_checks"], [])
+        match = self.relay(*options, "--here", "--", *command, cwd=sub)
+        self.assertEqual(match.returncode, 0, match.stderr)
+        entry, = json.loads(match.stdout)["latest_checks"]
+        self.assertEqual((entry["command"], entry["cwd"]), (command, "pkg"))
+        self.assertIs(entry["current"], True)
+        (self.root / "app.py").write_text("value = 2\n", encoding="utf-8")
+        stale = self.relay(*options, "--here", "--", *command, cwd=sub)
+        self.assertEqual(stale.returncode, 1, stale.stderr)
+        entry, = json.loads(stale.stdout)["latest_checks"]
+        self.assertIs(entry["current"], False)
+        self.assertEqual(entry["exit_code"], 0)
+        self.assertEqual(marker.read_bytes(), b"x")
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_checks_require_ignores_other_failures_and_never_assumes_unknown_is_current(self):
+        self.save()
+        path = cli.path_for(self.root)
+        data = json.loads(path.read_bytes())
+        # A legacy record with no cwd belongs to the root.
+        good = {"command": ["run"], "exit_code": 0, "recorded_at": data["saved_at"],
+                "fingerprint": data["snapshot"]["fingerprint"], "changed_during_run": False}
+        data["records"] = [good, dict(good, command=["other"], exit_code=7)]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        options = ["checks", "--require", "--json", "--", "run"]
+        result = self.relay(*options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry, = json.loads(result.stdout)["latest_checks"]
+        self.assertEqual((entry["command"], entry["cwd"]), (["run"], "."))
+        data["records"].append(dict(good, changed_during_run=None))
+        path.write_text(json.dumps(data), encoding="utf-8")
+        unknown = self.relay(*options)
+        self.assertEqual(unknown.returncode, 1, unknown.stderr)
+        entry, = json.loads(unknown.stdout)["latest_checks"]
+        self.assertIs(entry["current"], False)
+
+    def test_checks_require_rejects_usage_errors_and_invalid_history(self):
+        self.save()
+        for args in (["--require"], ["--require", "--"], ["--require", "run"],
+                     ["--require", "--", ""], ["--here"], ["--", "run"]):
+            with self.subTest(args=args):
+                invalid = self.relay("checks", "--json", *args)
+                self.assertEqual(invalid.returncode, 2, invalid.stderr)
+                self.assertEqual(invalid.stdout, "")
+        missing = self.relay("checks", "--require", "--", "run")
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("未找到", missing.stdout)
+        path = cli.path_for(self.root)
+        data = json.loads(path.read_bytes())
+        data["records"].append(None)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        broken = self.relay("checks", "--json", "--require", "--", "run")
+        self.assertEqual(broken.returncode, 2)
+        self.assertEqual(broken.stdout, "")
+        self.assertIn("第 1 条", broken.stderr)
+
+    def test_checks_require_reports_unreadable_checkpoints_as_errors(self):
+        self.save()
+        path = cli.path_for(self.root)
+        data = json.loads(path.read_bytes())
+        data["records"].append({"command": ["run"], "exit_code": 0, "recorded_at": data["saved_at"],
+                                "fingerprint": data["snapshot"]["fingerprint"], "changed_during_run": False})
+        deep = json.dumps(data["records"])[:-1] + "," + "[" * 3000 + "]" * 3000 + "]"
+        for name, raw in (
+            ("deep", json.dumps(dict(data, records=None)).replace('"records": null', '"records": ' + deep)),
+            ("bool", json.dumps(dict(data, schema_version=True))),
+            ("float", json.dumps(dict(data, schema_version=1.0))),
+        ):
+            with self.subTest(name=name):
+                path.write_bytes(raw.encode())
+                result = self.relay("checks", "--json", "--require", "--", "run")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+                if name == "deep":
+                    # Some decoders reach record validation before hitting a recursion limit.
+                    self.assertIn(result.stderr.strip(), (
+                        "relay: 交接记录嵌套过深，无法读取。",
+                        "relay: 第 2 条命令记录无效，应为对象。",
+                    ))
+                else:
+                    self.assertIn("不支持的格式或版本", result.stderr)
+                self.assertEqual(path.read_bytes(), raw.encode())
+
+    def test_checks_require_reports_decoder_recursion_as_a_read_error(self):
+        self.save()
+        out, err = StringIO(), StringIO()
+        with patch.object(cli, "repo_root", return_value=self.root), redirect_stdout(out), redirect_stderr(err):
+            with patch.object(cli.json, "loads", side_effect=RecursionError):
+                status = cli.main(["checks", "--json", "--require", "--", "run"])
+        self.assertEqual(status, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue().strip(), "relay: 交接记录嵌套过深，无法读取。")
 
     def test_checks_keep_literal_directory_names_and_argv(self):
         self.save()
