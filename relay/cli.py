@@ -434,10 +434,16 @@ def read(root: Path) -> int:
     return 0
 
 
+def _has_task_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def save(root: Path, args, *, expected_revision: str | None = None) -> int:
     # A deleted checkpoint is a conflict for an editor holding its previous revision.
-    if expected_revision in (None, "missing") and not (args.goal and args.next_action) and not path_for(root).exists():
-        raise RelayError("首次保存需要 --goal 和 --next。")
+    if (expected_revision in (None, "missing")
+            and not (_has_task_text(args.goal) and _has_task_text(args.next_action))
+            and not path_for(root).exists()):
+        raise RelayError("首次保存需要 --goal 和 --next，内容不能全为空白。")
     current = snapshot(root)
     with _locked_checkpoint(root) as (previous, revision):
         if expected_revision is not None and revision != expected_revision:
@@ -445,11 +451,19 @@ def save(root: Path, args, *, expected_revision: str | None = None) -> int:
         previous = previous or {}
         goal = args.goal if args.goal is not None else previous.get("goal")
         next_action = args.next_action if args.next_action is not None else previous.get("next_action")
-        if not goal or not next_action:
-            raise RelayError("首次保存需要 --goal 和 --next。")
+        # Validate the effective values after the revision check. Explicit replacements
+        # can repair malformed fields without copying bad values into a new revision.
+        if not _has_task_text(goal):
+            raise RelayError("任务目标必须包含非空白文字，请用 --goal 指定。")
+        if not _has_task_text(next_action):
+            raise RelayError("下一步必须包含非空白文字，请用 --next 指定。")
+        done = args.done if args.done is not None else previous.get("done_claims", [])
+        blockers = args.blocker if args.blocker is not None else previous.get("blockers", [])
+        for values, option in ((done, "--clear-done"), (blockers, "--clear-blockers")):
+            if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+                raise RelayError(f"交接列表必须由字符串组成，请核对后重新指定或用 {option} 清空。")
         data = {"schema_version": VERSION, "saved_at": now(), "goal": goal, "next_action": next_action,
-                "done_claims": args.done if args.done is not None else previous.get("done_claims", []),
-                "blockers": args.blocker if args.blocker is not None else previous.get("blockers", []),
+                "done_claims": done, "blockers": blockers,
                 "snapshot": current, "records": previous.get("records", [])}
         _write_checkpoint(root, data)
     print_text(f"交接已保存：{path_for(root)}")
