@@ -168,6 +168,34 @@ class IgnoreTests(unittest.TestCase):
         self.relay("save", "--goal", "private-goal", "--next", "review")
         self.check_ignore("tracked")
 
+    def check_short_alias(self, alias):
+        old = self.root / alias
+        old.parent.mkdir()
+        old.write_text("old", encoding="utf-8")
+        self.git("add", "--", alias)
+        self.assertIn(alias.encode(), self.git("ls-files", "-z").split(b"\0"))
+        old.unlink()
+        old.parent.rmdir()
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        with self.subTest(stage="before first save"):
+            self.check_ignore("unknown")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        if not old.exists():
+            self.skipTest("volume did not generate this short name")
+        self.assertTrue(old.samefile(self.root / CHECKPOINT))
+        with self.subTest(stage="after save"):
+            self.check_ignore("tracked")
+        self.git("add", "-A")
+        self.assertIn(b"private-goal", self.git("show", ":" + alias))
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 filenames")
+    def test_indexed_short_filename(self):
+        self.check_short_alias(".agent-relay/CHECKP~1.JSO")
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 directories")
+    def test_indexed_short_directory(self):
+        self.check_short_alias("AGENT-~1/checkpoint.json")
+
     def test_outside_repository_skips_ignore_check(self):
         with tempfile.TemporaryDirectory() as outside:
             self.root = Path(outside)

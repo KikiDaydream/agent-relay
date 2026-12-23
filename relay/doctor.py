@@ -129,10 +129,13 @@ def _tracked_checkpoint(root: Path, target: bytes, entries: list[bytes]) -> bool
     if target in entries:
         return True
     aliases = [name for name in entries if name.lower() == target.lower()]
-    if not aliases:
-        return False
-    if git(root, "config", "--bool", "--default=false", "--get", "core.ignoreCase").strip() == b"true":
+    if aliases and git(root, "config", "--bool", "--default=false", "--get", "core.ignoreCase").strip() == b"true":
         return True
+    if os.name == "nt":
+        # A deleted index entry can become the generated 8.3 name of either
+        # component on the next save. Do not assume a particular numeric suffix.
+        short = re.compile(rb"(?:\.agent-relay|[^./]{1,6}~[0-9]+)/(?:checkpoint\.json|[^./]{1,6}~[0-9]+\.jso)", re.I)
+        aliases.extend(name for name in entries if b"~" in name and short.fullmatch(name))
     # A missing alias cannot be compared until the file exists. Let the caller
     # report unknown instead of giving an all-clear before the first save.
     return any((root / os.fsdecode(target)).samefile(root / os.fsdecode(name)) for name in aliases)
