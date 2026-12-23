@@ -290,6 +290,16 @@ def _finite_number(token: str) -> float:
     return number
 
 
+def _check_nesting(value, depth: int = 1) -> None:
+    # The decoder may accept more levels than the indented writer can emit.
+    # Check at load time, before record has launched a command with side effects.
+    if depth > 128:
+        raise RelayError("交接记录嵌套过深，无法读取。")
+    for child in value.values() if isinstance(value, dict) else value:
+        if isinstance(child, (dict, list)):
+            _check_nesting(child, depth + 1)
+
+
 def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
     try:
         raw = path_for(root).read_bytes()
@@ -300,6 +310,7 @@ def _read_checkpoint(root: Path) -> tuple[dict | None, str]:
                 or data["schema_version"] != VERSION or not isinstance(data.get("snapshot"), dict)
                 or not isinstance(data.get("records"), list)):
             raise ValueError("不支持的格式或版本")
+        _check_nesting(data)
         return data, sha(raw)
     except FileNotFoundError:
         return None, "missing"

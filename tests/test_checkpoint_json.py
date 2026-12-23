@@ -86,6 +86,35 @@ class CheckpointJSONTests(unittest.TestCase):
         self.assertEqual(cli.load_versioned(self.root), (json.loads(raw), cli.sha(raw)))
         self.assertFalse(self.path.with_suffix(".lock").exists())
 
+    def test_decodable_history_too_deep_to_rewrite_never_launches_command(self):
+        self.init_repo()
+        nested = b"[" * 1050 + b"]" * 1050
+        raw = self.path.read_bytes().replace(b'"records": []', b'"records": [{"trace":' + nested + b'}]')
+        self.assertIn(nested, raw)
+        marker = self.root / "started"
+        for args in (("save", "--next", "new"),
+                     ("record", "--", sys.executable, "-c", "open('started', 'w').close()")):
+            with self.subTest(command=args[0]):
+                self.path.write_bytes(raw)
+                result = self.run_cli(*args)
+                self.assertFalse(marker.exists())
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.strip(), "relay: 交接记录嵌套过深，无法读取。")
+                self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_container_limit_counts_the_root_and_both_object_and_array(self):
+        for levels in (128, 129):
+            # One root object and one top-level array containing nested objects.
+            raw = (b'{"schema_version":1,"snapshot":{},"records":[],"other":['
+                   + b'{"x":' * (levels - 2) + b'0' + b'}' * (levels - 2) + b']}')
+            self.path.write_bytes(raw)
+            if levels == 128:
+                self.assertEqual(cli.load(self.root), json.loads(raw))
+            else:
+                with self.assertRaisesRegex(cli.RelayError, "嵌套过深"):
+                    cli.load(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
