@@ -134,11 +134,30 @@ def _tracked_checkpoint(root: Path, target: bytes, entries: list[bytes]) -> bool
     if os.name == "nt":
         # A deleted index entry can become the generated 8.3 name of either
         # component on the next save. Do not assume a particular numeric suffix.
-        short = re.compile(rb"(?:\.agent-relay|[^./]{1,6}~[0-9]+)/(?:checkpoint\.json|[^./]{1,6}~[0-9]+\.jso)", re.I)
-        aliases.extend(name for name in entries if b"~" in name and short.fullmatch(name))
-    # A missing alias cannot be compared until the file exists. Let the caller
-    # report unknown instead of giving an all-clear before the first save.
-    return any((root / os.fsdecode(target)).samefile(root / os.fsdecode(name)) for name in aliases)
+        short = re.compile(rb"(?:\.agent-relay|ag[^./~]*~[1-9][0-9]*)/"
+                           rb"(?:checkpoint\.json|ch[^./~]*~[1-9][0-9]*\.jso)", re.I)
+        for name in entries:
+            if b"~" in name and short.fullmatch(name):
+                folder, file = name.split(b"/")
+                if (b"~" not in folder or len(folder) <= 8) and (b"~" not in file or len(file) <= 12):
+                    aliases.append(name)
+    # One missing alias must not hide a second, confirmed match.
+    unresolved = False
+    path = root / os.fsdecode(target)
+    for name in aliases:
+        other = root / os.fsdecode(name)
+        try:
+            if other.samefile(path):
+                return True
+        except FileNotFoundError:
+            # A name already occupied by another file cannot be generated
+            # for a new checkpoint. A missing index name could reappear.
+            unresolved |= not other.exists()
+        except OSError:
+            unresolved = True
+    if unresolved:
+        raise RelayError("无法确认索引中的交接文件别名。")
+    return False
 
 
 def _check_ignore(root: Path) -> dict:

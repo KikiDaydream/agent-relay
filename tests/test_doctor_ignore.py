@@ -196,6 +196,49 @@ class IgnoreTests(unittest.TestCase):
     def test_indexed_short_directory(self):
         self.check_short_alias("AGENT-~1/checkpoint.json")
 
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 directories")
+    def test_unrelated_backup_names_do_not_block_first_save(self):
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        paths = []
+        for name in ("backup~1", "backup~20261223", "AGENT-~12"):
+            path = self.root / name / "checkpoint.json"
+            path.parent.mkdir()
+            path.write_text("backup", encoding="utf-8")
+            paths.append(path)
+        self.git("add", "-A")
+        with self.subTest(stage="files present"):
+            self.check_ignore("ignored")
+        for path in paths:
+            path.unlink()
+        with self.subTest(stage="index only"):
+            self.check_ignore("ignored")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        self.check_ignore("ignored")
+        self.git("add", "-A")
+        self.assertEqual(self.git("ls-files", "-z").split(b"\0"), [b".gitignore", b""])
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 directories")
+    def test_confirmed_alias_wins_over_missing_candidate(self):
+        aliases = ("AGENT-~1/checkpoint.json", "AGENT-~2/checkpoint.json")
+        for name in aliases:
+            path = self.root / name
+            path.parent.mkdir()
+            path.write_text("old", encoding="utf-8")
+            self.git("add", "--", name)
+            path.unlink()
+            path.parent.rmdir()
+        (self.root / ".agent-reserved").mkdir()
+        (self.root / ".gitignore").write_text("/.agent-relay/\n", encoding="utf-8")
+        self.relay("save", "--goal", "private-goal", "--next", "review")
+        second = self.root / aliases[1]
+        if not second.exists():
+            self.skipTest("volume did not generate a second short name")
+        self.assertFalse((self.root / aliases[0]).exists())
+        self.assertTrue(second.samefile(self.root / CHECKPOINT))
+        self.check_ignore("tracked")
+        self.git("add", "-A")
+        self.assertIn(b"private-goal", self.git("show", ":" + aliases[1]))
+
     def test_outside_repository_skips_ignore_check(self):
         with tempfile.TemporaryDirectory() as outside:
             self.root = Path(outside)
