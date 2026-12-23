@@ -75,6 +75,23 @@ class HistoryValidationTests(unittest.TestCase):
             with self.subTest(history=name):
                 self.assert_rejected(self.write(handoff_history=bad))
 
+    def test_duplicate_history_field_cannot_hide_or_discard_a_retained_version(self):
+        original = self.write()
+        version = self.data["handoff_history"][0]["version"]
+        old = json.loads(self.invoke("history", version, "--json"))
+        self.assertEqual(old["self_reported"]["goal"], "old")
+
+        # A last-key-wins decoder would show an empty list, then silently lose
+        # the retained handoff on the next ordinary partial save.
+        raw = original[:-1] + b', "handoff_history": []}'
+        for args in (("history", "--json"), ("history", version, "--json"),
+                     ("save", "--next", "changed"), ("save", "--history", "clear")):
+            with self.subTest(args=args):
+                self.path.write_bytes(raw)
+                mtime = self.path.stat().st_mtime_ns
+                self.invoke(*args, expected=2)
+                self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), (raw, mtime))
+
     def test_clear_repairs_only_after_matching_the_damaged_file_revision(self):
         stale = cli.sha(self.write())
         raw = self.write(handoff_history=[{"PRIVATE_FIELD": "\ud800"}])
