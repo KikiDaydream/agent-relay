@@ -49,6 +49,7 @@ relay checks
 | [只看每项检查的最近结果](#只看每项检查的最近结果) | `relay checks` |
 | [打开本地网页](#本地网页界面) | `relay ui` 或 `relay ui --read-only` |
 | [读取可编辑的任务和版本](#多个客户端编辑同一份交接) | `relay read` |
+| [查阅已保留的交接版本](#查阅已保留的交接版本) | `relay history` 或 `relay history 版本` |
 
 ### 检查仓库和交接文件
 
@@ -84,6 +85,34 @@ relay ui
 `--done` 和 `--blocker` 都可以重复填写。本次填写的条目会一起替换对应的原列表。省略选项会保留原列表，传入空字符串会保存一个空白条目。同一列表不能同时替换和清空。可以一次清空两个列表。
 
 例如，测试通过后，运行 `relay save --clear-blockers --done "测试已通过"` 可以清空阻碍并更新已完成的工作。
+
+### 查阅已保留的交接版本
+
+如果切换会话后还想找到某次保存的任务文字，在**那一次**保存时加上 `--history keep`。例如，先后保留下列两版，再更新当前任务。
+
+```bash
+relay save --history keep --goal "修复缓存过期" --next "复现读到旧值" --blocker "缺少用例"
+relay save --history keep --next "修复缓存判断" --done "补齐用例" --clear-blockers
+relay save --next "复核回归结果"
+relay history
+```
+
+列表只显示保留的版本和 UTC 保存时间，按保存顺序从新到旧排列。复制第二行完整的 `h1-…` 版本号，运行 `relay history 版本号` 可查看第一版自述，包括当时的阻碍。也可以直接在 PowerShell 中读取。
+
+```powershell
+$versions = (relay history --json | ConvertFrom-Json).versions
+relay history $versions[1].version --json
+```
+
+- 列表 JSON 的 `versions` 数组只含 `version` 和 `saved_at`。指定版本后返回这两项和 `self_reported`，包括 `goal`、`next_action`、`done` 和 `blockers`。两种输出的 `schema_version` 都是 1。查看不扫描工作区、不创建锁文件、不执行命令，也不判断当前代码是否通过检查。自述未经验证，请先核对内容。
+- 每次选留都会生成独立的版本号，内容和时间相同也能区分。它与 `relay read` 用于条件保存的 `revision` 分开，不能互换。无保留版本时列表为空。版本不完整、不存在、已淘汰或历史损坏时返回 2，标准输出为空，不会改为展示最新交接。
+- **默认不另存历史。** `keep` 在本次保存成功时保留合并后的完整自述，包括沿用的字段。普通保存、网页保存和 `record` 不增加版本。以后修改或清空当前字段，已经选留的文字仍在本地文件中。请勿填写密钥，分享前先检查内容，并避免把 `.agent-relay/` 提交到 Git。
+- 要删除所有选留版本，可运行 `relay save --history clear`。这也是一次保存，会更新工作区比较基准，保留命令记录。可搭配 `--if-revision` 防止误删别人的新版本。这个操作无法清除文件备份或已经分享的副本。
+- 清空历史前会先核对指定的文件版本，再检查本次修改和沿用的四项自述。目标和下一步必须包含非空白文字，已完成和阻碍必须是字符串列表，可以为空。可在同一次保存中纠正坏字段，例如加上 `--next "复核测试" --clear-done`。版本冲突返回 3，自述无效返回 2，两种情况都保留原交接及历史。
+- 使用 `--history keep` 或 `--history clear` 时，如果文件已经写入，但输出确认信息失败，命令返回 2 并在标准错误中提示“交接已保存”。请先用 `relay history` 和 `relay read` 核对。直接重试 `keep` 可能再淘汰一个旧版本。
+- 交接文件仍为版本 1。可选的 `handoff_history` 与当前交接在同一把写锁下原子替换，只保留最近 20 版，每版上限 64 KiB（含 UTF-8 JSON 的缩进、外层结构和校验信息），超限拒绝整次保存。历史不复制命令记录或 Git 快照。版本号用于校验保存内容，文件未签名。
+- 选留的历史损坏时，`doctor` 会报告交接记录错误，`record` 会在启动命令前停止。请先备份并核查文件。如果文件可正常解码、`schema_version` 是整数 `1` 且确认可丢弃全部选留版本，可用 `save --history clear` 清除损坏的历史。如果文件中出现两个同名的 `handoff_history` 字段，Relay 会拒绝读取和保存，清空选项也无法绕过此检查。
+- 旧文件按空历史读取，不会补录过去的文字。旧版 Relay 的 `save` 可能丢弃历史字段，请使用支持 `history` 的版本继续保存。
 
 ### 运行命令并记录结果
 
